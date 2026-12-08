@@ -19095,7 +19095,7 @@ mod copy_enhanced_barrier_tests {
 
     #[test]
     fn skippable_after_steps_guards_barriers_queries_and_preserves_untouched() {
-        let (mut host_list, _log) = mock_host_list();
+        let (mut host_list, _log) = crate::host::pix_test_support::mock_host_list();
         assert!(!host_list.is_title());
         assert!(host_list.untouched());
         assert!(host_list.skippable_after_steps());
