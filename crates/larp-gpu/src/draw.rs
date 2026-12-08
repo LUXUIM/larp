@@ -2435,6 +2435,32 @@ fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
 }
 
+/// Whether a list can be built from the list before it ([`State::stand`]):
+/// the layout names the same entries in the same order (index and class),
+/// and the list before holds a record for each. A list that breaks the last
+/// is built whole: a build from it would write a record past the end
+/// (upstream #3844 / PR #4031: `index out of bounds` in a no-unwind frame).
+fn names_the_same(entries: &[u32], before: &[u32], records: usize) -> bool {
+    const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+    entries.len() == before.len()
+        && records == entries.len()
+        && entries.iter().zip(before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+}
+
+#[cfg(test)]
+mod names_the_same_tests {
+    use super::names_the_same;
+    use crate::tablefill::{CLASS_SHIFT, SRV};
+
+    #[test]
+    fn a_list_before_short_of_records_does_not_carry() {
+        let now: Vec<u32> = (0..7).map(|k| k | SRV << CLASS_SHIFT).collect();
+        assert!(!names_the_same(&now, &now, 6));
+        assert!(!names_the_same(&now, &now, 8));
+        assert!(names_the_same(&now, &now, 7));
+    }
+}
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -5867,11 +5893,11 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
             let from_before = from_before
                 && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && names_the_same(&built.entries, &built.before, built.records.len())
+                && built.words.len() == count.max(1) as usize
+                && built.at.len() == built.words.len();
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
