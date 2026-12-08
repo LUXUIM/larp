@@ -4040,7 +4040,7 @@ impl State {
             None
         };
         #[cfg(feature = "diagnostics")]
-        let fast_hit: Option<(PublishedSpans, usize)> = None;
+        let fast_hit: Option<(PublishedSpans, u32)> = None;
         let (published, views, looked) = if let Some((published, views)) = fast_hit {
             (published, views, 0usize)
         } else {
