@@ -132,6 +132,9 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// Lock-free hint that `changed` is non-empty (set on insert under lock,
+    /// cleared when `buffer_changes()` drains it under lock).
+    has_changed: std::sync::atomic::AtomicBool,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -591,6 +594,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
+            has_changed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1488,8 +1492,17 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
+    /// Lock-free check for whether `buffer_changes()` has pending slots.
+    pub(crate) fn has_buffer_changes(&self) -> bool {
+        self.has_changed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+        if !self.has_changed.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_changed.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut *changed).into_iter().collect()
     }
 
@@ -1510,7 +1523,9 @@ impl HostHeap {
         FREED_SLOTS[0].fetch_add(1, Relaxed);
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            changed.insert(index);
+            self.has_changed.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1580,10 +1595,9 @@ impl HostHeap {
             buffers.remove(&index)
         };
         if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
+            changed.insert(index);
+            self.has_changed.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 

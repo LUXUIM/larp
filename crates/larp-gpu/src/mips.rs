@@ -571,6 +571,24 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *queued)
 }
 
+/// Puts unprocessed ops back at the front of the queue in their original FIFO
+/// order, ahead of anything newly queued while a budgeted drain ran.
+pub(crate) fn requeue_front(mut rest: Vec<Op>) {
+    if rest.is_empty() {
+        return;
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    rest.append(&mut *queued);
+    *queued = rest;
+    HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Nudges the background mip-texture worker to pre-create `hosted` ahead of
+/// the next `Host::mips_send` drain.
+pub(crate) fn ensure_ahead(hosted: &Arc<Hosted>) {
+    made_ahead(hosted);
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {

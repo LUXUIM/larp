@@ -343,14 +343,14 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
         .map(|heap| std::ptr::from_ref(heap.host().unwrap()) as usize)
         .collect();
     {
-        let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = HEAP_PICKS.write().unwrap_or_else(|e| e.into_inner());
         let picks = guard.get_or_insert_with(Default::default);
         for &at in &host_pointers {
             picks.entry(at).or_insert_with(Picks::default);
         }
     }
     drop(heaps);
-    let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = HEAP_PICKS.read().unwrap_or_else(|e| e.into_inner());
     for &at in &host_pointers {
         assert!(
             !guard.as_ref().is_some_and(|picks| picks.contains_key(&at)),
@@ -1859,8 +1859,8 @@ struct Span {
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
 /// for the run, and a recycled `HostHeap` address would reuse stale passes,
 /// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
-    std::sync::Mutex::new(None);
+static HEAP_PICKS: std::sync::RwLock<Option<std::collections::HashMap<usize, Picks>>> =
+    std::sync::RwLock::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
@@ -1872,9 +1872,9 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 fn forget_heap_at(host_ptr: usize) {
     // Take the entry out under the lock and drop it after: a large view
     // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
-    // and every recording thread passes through this mutex.
+    // and every recording thread passes through this lock.
     let gone = HEAP_PICKS
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
@@ -3991,10 +3991,32 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let host_key = std::ptr::from_ref(host) as usize;
+        // Concurrent read-only fast path: when no heap buffer slot, staged
+        // copy, or ended view changed since the last pass, all 8 recording
+        // threads can clone `PublishedSpans` in parallel without contending on
+        // the write lock.
+        #[cfg(not(feature = "diagnostics"))]
+        let fast_hit = if !host.has_buffer_changes() {
+            let seq = crate::descriptor::stage::seq();
+            let ended = crate::descriptor::ended_count();
+            let kept = HEAP_PICKS.read().unwrap_or_else(|e| e.into_inner());
+            kept.as_ref()
+                .and_then(|m| m.get(&host_key))
+                .filter(|p| p.passes > 0 && p.seq == seq && p.ended == ended && !p.spans_dirty)
+                .and_then(|p| p.published.clone().map(|pub_spans| (pub_spans, p.views)))
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
+        let fast_hit: Option<(PublishedSpans, usize)> = None;
+        let (published, views, looked) = if let Some((published, views)) = fast_hit {
+            (published, views, 0usize)
+        } else {
+        let mut kept = HEAP_PICKS.write().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
+            .entry(host_key)
             .or_default();
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
@@ -4178,6 +4200,8 @@ impl State {
             picks.scratch_slots = slots;
         }
         drop(kept);
+        (published, views, looked)
+        };
         // The copies whose card buffer is the layer's are only held
         // (`Shadow::owned_use`): as one batch, with the list's lock taken
         // once.
@@ -7978,7 +8002,7 @@ mod tests {
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
         {
-            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = HEAP_PICKS.write().unwrap_or_else(|e| e.into_inner());
             let picks = guard.get_or_insert_with(Default::default);
             picks.insert(gone, Picks::default());
             picks.insert(kept, Picks::default());
@@ -7986,7 +8010,7 @@ mod tests {
 
         forget_heap_at(gone);
 
-        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = HEAP_PICKS.read().unwrap_or_else(|e| e.into_inner());
         let picks = guard.as_ref().expect("the cache is made");
         assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
         assert!(picks.contains_key(&kept), "another heap's picks must stay");

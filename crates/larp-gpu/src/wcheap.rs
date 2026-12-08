@@ -762,8 +762,11 @@ pub fn unlocking(lock: Lock) {
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {
-        crate::bufobj::lock_closing(&object);
+        // Upload before releasing `open` (Release ordering) so `Host::submit`
+        // seeing `!object.lock_open()` (Acquire) knows the close upload is
+        // already queued and can skip a redundant memcpy.
         let how = crate::shadow::object_written(&object);
+        crate::bufobj::lock_closing(&object);
         crate::bufobj::closed(&object, how);
         return;
     }

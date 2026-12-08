@@ -2592,16 +2592,31 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 /// read them, or whose texture left the registry, marked due: the drain
 /// makes each again (`Host::texture_send`, at every submission), and
 /// [`hold`] decides it from its record.
+#[allow(dead_code)]
 pub(crate) fn due() -> Vec<u64> {
+    due_budgeted(usize::MAX)
+}
+
+/// Like [`due`], but caps non-released mip-upgrade flips at `max_upgrades`
+/// per submission (released textures with `left == true` are never capped so
+/// they always flip before linger expires). Held mip-upgrade slots already
+/// show a valid older texture, so pacing them spreads aim/streaming bursts
+/// across submissions without ever leaving textures unshown.
+pub(crate) fn due_budgeted(max_upgrades: usize) -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
+        let mut upgrades = 0usize;
+        for (&handle, h) in held.iter_mut() {
+            if h.hosted.left.load(Relaxed) {
                 h.due = true;
-                handle
-            },
-        ));
+                due.push(handle);
+            } else if upgrades < max_upgrades && h.hosted.copied_before_any_reader() {
+                h.due = true;
+                due.push(handle);
+                upgrades += 1;
+            }
+        }
     }
     due
 }
@@ -2717,6 +2732,7 @@ pub(crate) fn record_as_made(handle: u64) {
 /// After the drain made the due slot at `handle` again: one still due was
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.
+#[allow(dead_code)]
 pub(crate) fn tried(handle: u64) {
     let mut held = held();
     if held.get(&handle).is_some_and(|h| h.due)
@@ -2724,6 +2740,26 @@ pub(crate) fn tried(handle: u64) {
     {
         HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_NOT_MADE);
+    }
+}
+
+/// Batched version of [`tried`]: acquires `HELD` once for all due handles.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() || HOLDING.load(Relaxed) == 0 {
+        return;
+    }
+    let mut held = held();
+    let mut removed = 0u64;
+    for &handle in handles {
+        if held.get(&handle).is_some_and(|h| h.due)
+            && let Some(h) = held.remove(&handle)
+        {
+            removed += 1;
+            h.given_up(GAVE_UP_NOT_MADE);
+        }
+    }
+    if removed > 0 {
+        HOLDING.fetch_sub(removed, Relaxed);
     }
 }
 
@@ -3014,10 +3050,27 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 /// Title slots showing this handle and creation views that first get a
 /// texture at this drain. Creation views use the current record's mirror
 /// path in case the title has rewritten the slot since the null mirror.
+#[allow(dead_code)]
 pub(crate) fn mip_slots_to_remake(handle: u64) -> (Vec<u64>, BTreeSet<u64>) {
     with_registry(|r| {
         let shown = r.by_address.get(&handle).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default();
         (shown, r.take_creation_slots(handle))
+    })
+}
+
+/// Batched version of [`mip_slots_to_remake`]: acquires the registry lock once
+/// for all mip handles shown in a single `Host::mips_send` drain.
+pub(crate) fn mip_slots_to_remake_batch(handles: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, BTreeSet<u64>) {
+    with_registry(|r| {
+        let mut shown = Vec::new();
+        let mut creation = BTreeSet::new();
+        for (handle, _) in handles {
+            if let Some(v) = r.by_address.get(handle) {
+                shown.extend(v.iter().map(|(h, _)| *h));
+            }
+            creation.extend(r.take_creation_slots(*handle));
+        }
+        (shown, creation)
     })
 }
 

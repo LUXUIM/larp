@@ -206,7 +206,7 @@ impl Object {
 
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
-        self.open.load(Relaxed) > 0
+        self.open.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -912,7 +912,10 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object
+        .open
+        .fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |n| n.checked_sub(1))
+        .is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);

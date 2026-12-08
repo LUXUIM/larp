@@ -4941,7 +4941,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+const LATE_MOST: usize = 512;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -8175,16 +8175,18 @@ impl Host {
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
+        let mut total_local = [0u64; 2 * COPY_CLASSES];
         for r_idx in 0..count {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
-            let mut local = [0u64; 2 * COPY_CLASSES];
             // SAFETY: the list's last submission finished; live buffers (the
-            // caller keeps them until this one has).
+            // caller keeps them until this one has). Each overlapping run gets
+            // its own ExecuteCommandLists so D3D12 COPY-queue COMMON decay
+            // orders overlapping writes without AMD SDMA enhanced-barrier hangs.
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    emit_run(&list, r_idx, &mut total_local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -8194,14 +8196,14 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
-            for (idx, val) in local.into_iter().enumerate() {
-                if val != 0 {
-                    COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
-                }
-            }
-            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        for (idx, val) in total_local.into_iter().enumerate() {
+            if val != 0 {
+                COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(count as u64, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -8306,13 +8308,13 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
-        let due = crate::texevents::due();
+        let due = crate::texevents::due_budgeted(tex_flip_budget());
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
+            for &handle in &due {
                 crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
             }
+            crate::texevents::tried_batch(&due);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -8449,11 +8451,13 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let mut ops = crate::mips::take();
         if ops.is_empty() {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        let budget = mips_send_budget();
+        let started = std::time::Instant::now();
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
@@ -8483,13 +8487,60 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut processed = 0usize;
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
-                for op in &ops {
+                for (idx, op) in ops.iter().enumerate() {
+                    if idx > 0
+                        && let Some(limit) = budget
+                    {
+                        let over = started.elapsed() >= limit;
+                        let defer = match op {
+                            Op::Upload { into, .. } => {
+                                if over {
+                                    true
+                                } else if into.made().is_none()
+                                    && !into.unmade()
+                                    && !seen.iter().any(|s| std::sync::Arc::ptr_eq(&s.hosted, into))
+                                {
+                                    crate::mips::ensure_ahead(into);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Op::Copy { from, into, .. } => {
+                                if over {
+                                    true
+                                } else {
+                                    let mut needs_make = false;
+                                    for h in [from, into] {
+                                        if h.made().is_none()
+                                            && !h.unmade()
+                                            && !seen.iter().any(|s| std::sync::Arc::ptr_eq(&s.hosted, h))
+                                        {
+                                            crate::mips::ensure_ahead(h);
+                                            needs_make = true;
+                                        }
+                                    }
+                                    needs_make
+                                }
+                            }
+                            Op::Shows { hosted, .. } => {
+                                // Never orphan a Shows behind an Upload/Copy we already recorded
+                                // in this batch; otherwise respect the budget.
+                                over && !seen.iter().any(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted))
+                            }
+                        };
+                        if defer {
+                            break;
+                        }
+                    }
+                    processed = idx + 1;
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
@@ -8580,9 +8631,13 @@ impl Host {
             retire(buffer);
         }
         drop(seen);
+        if processed < ops.len() {
+            let rest = ops.split_off(processed);
+            crate::mips::requeue_front(rest);
+        }
         drop(ops);
-        for (handle, _) in shows {
-            let (slots, creation_slots) = crate::texevents::mip_slots_to_remake(handle);
+        if !shows.is_empty() {
+            let (slots, creation_slots) = crate::texevents::mip_slots_to_remake_batch(&shows);
             crate::mips::remade((slots.len() + creation_slots.len()) as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
@@ -10941,7 +10996,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
+            // Only upload objects whose write lock is still open: `wcheap`
+            // uploads before releasing `open` (Release/Acquire), so a closed
+            // lock's bytes are already queued and don't need a duplicate memcpy.
+            for object in used.iter().filter(|o| o.in_class() && o.lock_open()) {
                 if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
                     continue;
                 }
@@ -18506,6 +18564,53 @@ mod nvidia_driver_version_tests {
             61_664
         );
     }
+}
+
+fn parse_mips_send_budget(raw: Option<&str>) -> Option<std::time::Duration> {
+    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") || s == "0" {
+        return None;
+    }
+    match s.parse::<f64>() {
+        Ok(ms) if ms.is_finite() && ms > 0.0 => Some(std::time::Duration::from_secs_f64(ms / 1000.0)),
+        _ => None,
+    }
+}
+
+/// Optional per-submission CPU budget for `Host::mips_send` (`LARP_MIPS_BUDGET_MS`,
+/// off by default; set a positive number of ms to pace mip drains). Remaining ops
+/// stay queued in FIFO order for the next submission.
+fn mips_send_budget() -> Option<std::time::Duration> {
+    static BUDGET: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let raw = std::env::var("LARP_MIPS_BUDGET_MS").ok();
+        let budget = parse_mips_send_budget(raw.as_deref());
+        tracing::info!(
+            budget_ms = budget.map(|d| d.as_secs_f64() * 1000.0),
+            "mips: per-submission drain budget (LARP_MIPS_BUDGET_MS; 0/off disables)"
+        );
+        budget
+    })
+}
+
+const DEFAULT_TEX_FLIP_BUDGET: usize = 64;
+
+/// Max non-released mip-upgrade slot flips per submission in `Host::texture_send`
+/// (`LARP_TEX_FLIP_BUDGET`, default 64; `0` or `off` disables the cap).
+fn tex_flip_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = match std::env::var("LARP_TEX_FLIP_BUDGET").ok().as_deref().map(str::trim) {
+            None | Some("") => DEFAULT_TEX_FLIP_BUDGET,
+            Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") || s == "0" => usize::MAX,
+            Some(s) => s.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(DEFAULT_TEX_FLIP_BUDGET),
+        };
+        tracing::info!(
+            budget = (budget != usize::MAX).then_some(budget),
+            "texevents: per-submission mip-upgrade flip budget (LARP_TEX_FLIP_BUDGET; 0/off disables)"
+        );
+        budget
+    })
 }
 
 const AMD_VENDOR_ID: u32 = 0x1002;
