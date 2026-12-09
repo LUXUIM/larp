@@ -833,10 +833,46 @@ pub extern "system" fn SetThreadGroupAffinity(
 /// under `1`'s `priority`, holds the render and recording threads at their
 /// mapped level ([`recordside`]).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let priority = if title_prio_clamp() { clamped_title_priority(priority) } else { priority };
     if !recordside::on() {
         return host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority);
     }
     recordside::title_priority(thread, priority)
+}
+
+/// `LARP_TITLE_PRIO_CLAMP=1` (opt-in, default off): the priority the title
+/// asks for one of its threads is held at above normal at most; time
+/// critical (15) and the background mode calls pass as asked. Threads the
+/// title lifts to highest can crowd out the ones it waits for (priority
+/// inversion; frames over 50 ms 13-28% to 2% on a 6-core host). The layer's
+/// own raise of the render and recording threads (`LARP_RECORD_SIDE`'s
+/// `priority`) still applies after it. [Androtim/MiniXS b33d725
+/// (`LARP_TITLE_PRIORITY_MAX`), by way of ByBogdy/victory-bogdy V1.6
+/// `BOGDY_TITLE_PRIO_CLAMP`; GPL-3.0-or-later.]
+fn title_prio_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = title_prio_clamp_from(std::env::var("LARP_TITLE_PRIO_CLAMP").ok().as_deref());
+        if on {
+            tracing::info!("thread priority: LARP_TITLE_PRIO_CLAMP on; the title's threads at above normal at most");
+        }
+        on
+    })
+}
+
+fn title_prio_clamp_from(asked: Option<&str>) -> bool {
+    matches!(asked.map(str::trim), Some("1" | "on" | "true"))
+}
+
+/// `priority` held at above normal (1) at most; time critical (15) and the
+/// background mode begin/end (0x10000, 0x20000) kept.
+fn clamped_title_priority(priority: i32) -> i32 {
+    const ABOVE_NORMAL: i32 = 1;
+    const TIME_CRITICAL: i32 = 15;
+    match priority {
+        TIME_CRITICAL | 0x10000 | 0x20000 => priority,
+        _ => priority.min(ABOVE_NORMAL),
+    }
 }
 
 /// What `LARP_PRIORITY_BOOST` asks for about the title's
@@ -1167,5 +1203,30 @@ mod mode_and_l3_tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+}
+
+#[cfg(test)]
+mod title_prio_clamp_tests {
+    use super::*;
+
+    #[test]
+    fn off_unless_asked() {
+        assert!(!title_prio_clamp_from(None));
+        assert!(!title_prio_clamp_from(Some("0")));
+        assert!(title_prio_clamp_from(Some(" 1 ")));
+        assert!(title_prio_clamp_from(Some("on")));
+    }
+
+    #[test]
+    fn highest_goes_to_above_normal_and_the_rest_pass() {
+        assert_eq!(clamped_title_priority(2), 1);
+        assert_eq!(clamped_title_priority(1), 1);
+        assert_eq!(clamped_title_priority(0), 0);
+        assert_eq!(clamped_title_priority(-2), -2);
+        assert_eq!(clamped_title_priority(-15), -15);
+        assert_eq!(clamped_title_priority(15), 15);
+        assert_eq!(clamped_title_priority(0x10000), 0x10000);
+        assert_eq!(clamped_title_priority(0x20000), 0x20000);
     }
 }
