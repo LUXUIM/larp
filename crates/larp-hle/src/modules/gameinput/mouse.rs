@@ -3575,8 +3575,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= LEFT_STICK | X;
     }
 
-    // Wheel cycling: LT/RT inside the radial weapon wheel, UP/DOWN scope zoom while aiming,
-    // and LEFT/RIGHT otherwise.
+    // Wheel cycling: LT/RT inside the radial weapon wheel, UP/DOWN scope zoom while aiming a
+    // scoped rifle, and LEFT/RIGHT otherwise (aiming anything else: the shoulder / hand swap;
+    // upstream #3931). The weapon is read only when the wheel moved while aiming; unknown
+    // (out of play, another build): UP/DOWN while aiming, as before.
     if wheel_open {
         match wheel_dir {
             Some(1) => {
@@ -3592,7 +3594,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
                 right_trigger = 0.0;
             }
         }
-    } else if !driving && !flying && !minigame_mode && left_trigger > 0.5 {
+    } else if !driving
+        && !flying
+        && !minigame_mode
+        && left_trigger > 0.5
+        && wheel_dir.is_some()
+        && crate::vehicle::equipped_weapon_hash().is_none_or(crate::vehicle::is_scoped_rifle)
+    {
         match wheel_dir {
             Some(1) => buttons |= UP,
             Some(-1) => buttons |= DOWN,
