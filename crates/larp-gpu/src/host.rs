@@ -1923,7 +1923,7 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// The process's private bytes: its committed private memory
 /// (`PagefileUsage` of the short form of the counters), one counter read
 /// with no walk of the working set. Around the making of lists, and the
-/// performance panel's Commit row, made on the frame's path: there
+/// performance panel's Private commit row, made on the frame's path: there
 /// [`private_resident`] cost a walk of every page of the working set (the
 /// system counts `PrivateWorkingSetSize` so), several ms at 30 GB and more,
 /// a late present then an early one each time the panel was made (every
@@ -1938,6 +1938,55 @@ pub(crate) fn private_bytes() -> u64 {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     c.PagefileUsage as u64
+}
+fn commit_bytes_from_pages(used_pages: u64, limit_pages: u64, page_size: u64) -> Option<(u64, u64)> {
+    if limit_pages == 0 || page_size == 0 {
+        return None;
+    }
+    Some((
+        used_pages.saturating_mul(page_size),
+        limit_pages.saturating_mul(page_size),
+    ))
+}
+
+/// System-wide committed memory used and commit limit, in bytes.
+pub(crate) fn system_commit_bytes() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: PERFORMANCE_INFORMATION is an output-only C struct; zero is a valid initial state.
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size;
+    // SAFETY: `info` is writable and `size` is its exact structure size.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 {
+        return None;
+    }
+    commit_bytes_from_pages(info.CommitTotal as u64, info.CommitLimit as u64, info.PageSize as u64)
+}
+
+#[cfg(test)]
+mod system_commit_bytes_tests {
+    use super::{commit_bytes_from_pages, system_commit_bytes};
+
+    #[test]
+    fn converts_system_commit_pages_to_bytes() {
+        assert_eq!(commit_bytes_from_pages(40, 64, 4096), Some((40 * 4096, 64 * 4096)));
+    }
+
+    #[test]
+    fn rejects_missing_system_commit_page_size_or_limit() {
+        assert!(commit_bytes_from_pages(1, 64, 0).is_none());
+        assert!(commit_bytes_from_pages(1, 0, 4096).is_none());
+    }
+
+    #[test]
+    fn system_commit_query_returns_a_valid_limit() {
+        let (used, limit) = system_commit_bytes()
+            .expect("K32GetPerformanceInfo should be available on Windows");
+        assert!(limit > 0);
+        assert!(used <= limit);
+    }
 }
 
 /// The process's private memory that is in the PC's physical memory (the
