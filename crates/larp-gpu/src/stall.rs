@@ -324,6 +324,12 @@ pub(crate) fn start() {
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+/// The stack printer [`stacks_with`] kept, for `crate::hitch`'s stacks of a
+/// slow frame (`LARP_HITCH_STACKS_MS`).
+pub(crate) fn stack_printer() -> Option<fn()> {
+    STACKS.get().copied()
+}
+
 /// Keeps `dump` for [`stacks`].
 pub(crate) fn stacks_with(dump: fn()) {
     let _ = STACKS.set(dump);

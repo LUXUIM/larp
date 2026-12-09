@@ -221,8 +221,103 @@ fn median(values: &mut [u64]) -> u64 {
     values[values.len() / 2]
 }
 
+/// `LARP_HITCH_STACKS_MS=<ms>` (off unless set; at least 100): while a frame
+/// has been in progress that long, every thread's stack is printed to the
+/// log (`larp_loader::dump_stacks`, through [`crate::cpusample::alone`]), so a
+/// slow frame the counters above cannot explain (the title's own work, its
+/// waits, a file read, the driver) shows where each thread stood in it.
+/// `LARP_HITCH_STACKS_MAX` dumps a run (default 6), at least
+/// [`STACKS_GAP`] apart, none in the first `LARP_HITCH_STACKS_FROM` seconds
+/// after the first present (default 60: the world's load is long anyway).
+struct StacksAsked {
+    ms: u64,
+    max: u32,
+    from_s: u64,
+}
+
+const STACKS_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn stacks_asked() -> Option<&'static StacksAsked> {
+    static ASKED: OnceLock<Option<StacksAsked>> = OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            let num = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+            let ms = num("LARP_HITCH_STACKS_MS").filter(|&ms| ms > 0)?.max(100);
+            let max = num("LARP_HITCH_STACKS_MAX").map_or(6, |n| n.clamp(1, 50) as u32);
+            let from_s = num("LARP_HITCH_STACKS_FROM").unwrap_or(60);
+            tracing::info!(
+                ms,
+                max,
+                from_s,
+                "hitch stacks: every thread's stack is printed while a frame has been in progress this long (LARP_HITCH_STACKS_MS)"
+            );
+            Some(StacksAsked { ms, max, from_s })
+        })
+        .as_ref()
+}
+
+/// Presents so far, and the time of the last one (µs after [`epoch`]).
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_AT_US: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static AT: OnceLock<Instant> = OnceLock::new();
+    *AT.get_or_init(Instant::now)
+}
+
+/// Notes a present for the stacks' watcher, and starts it at the first.
+fn present_for_stacks() {
+    let Some(asked) = stacks_asked() else { return };
+    PRESENT_AT_US.store(epoch().elapsed().as_micros() as u64, Relaxed);
+    if PRESENTS.fetch_add(1, Relaxed) == 0 {
+        let first = epoch().elapsed();
+        let spawned = std::thread::Builder::new()
+            .name("larp-hitch-stacks".into())
+            .spawn(move || watch_for_stacks(asked, first));
+        if let Err(e) = spawned {
+            tracing::warn!("hitch stacks: the watcher did not start: {e}");
+        }
+    }
+}
+
+/// Looks every 10 ms whether the frame in progress is over `asked.ms`; prints
+/// every thread's stack once for such a frame.
+fn watch_for_stacks(asked: &'static StacksAsked, first: std::time::Duration) {
+    let Some(print) = crate::stall::stack_printer() else {
+        tracing::warn!("hitch stacks: no stack printer registered; nothing will be printed");
+        return;
+    };
+    let from = first + std::time::Duration::from_secs(asked.from_s);
+    let mut dumps = 0;
+    let mut dumped_for = u64::MAX;
+    let mut last_dump: Option<Instant> = None;
+    while dumps < asked.max {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let now = epoch().elapsed();
+        if now < from {
+            continue;
+        }
+        let presents = PRESENTS.load(Relaxed);
+        let since_ms = (now.as_micros() as u64).saturating_sub(PRESENT_AT_US.load(Relaxed)) / 1000;
+        if since_ms < asked.ms || presents == dumped_for || last_dump.is_some_and(|t| t.elapsed() < STACKS_GAP) {
+            continue;
+        }
+        dumped_for = presents;
+        last_dump = Some(Instant::now());
+        dumps += 1;
+        tracing::warn!(
+            target: "larp_gpu::hitch",
+            "hitch stacks: a frame has been in progress for {since_ms} ms (after present {presents}); every thread's stack follows ({dumps} of {})",
+            asked.max
+        );
+        crate::cpusample::alone(print);
+        tracing::warn!(target: "larp_gpu::hitch", "hitch stacks: end of dump {dumps}");
+    }
+}
+
 /// A frame was presented `us` after the one before.
 pub(crate) fn frame(us: u32) {
+    present_for_stacks();
     let Some(at) = threshold() else { return };
     let ms = us as f32 / 1000.0;
     let now = snapshot();
