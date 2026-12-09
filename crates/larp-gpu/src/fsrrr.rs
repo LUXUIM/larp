@@ -51,6 +51,42 @@ const DISPATCH_INDIRECT_SPECULAR: u64 = 0x0005_0048;
 const DENOISER_VERSION: u32 = (1 << 22) | (2 << 12);
 const SIGNAL_INDIRECT_SPECULAR: u32 = 1 << 5;
 const DISPATCH_RESET: u32 = 1 << 0;
+const DISPATCH_DEBUG_VIEW: u64 = 0x0005_0042;
+const ENABLE_DEBUGGING: u32 = 1 << 0;
+
+/// `ffxDispatchDescDenoiserDebugView`.
+#[repr(C)]
+struct DispatchDebugView {
+    header: Header,
+    output: Resource,
+    output_size: [u32; 2],
+    mode: u32,
+    viewport: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DispatchDebugView>() == 80);
+
+/// The denoiser's own debug view (`LARP_FSR_RR_DEBUG=1`, diagnostics builds): its overview of
+/// what it reconstructs (virtual hit positions, reprojected confidence, ...), into a texture of
+/// ours the pass recorder saves.
+fn debug_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && flag("LARP_FSR_RR_DEBUG").unwrap_or(false))
+}
+
+static DEBUG_TEXTURE: Mutex<Option<(ID3D12Resource, [u32; 2])>> = Mutex::new(None);
+
+fn debug_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+    let mut held = DEBUG_TEXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, s)) = held.as_ref()
+        && *s == size
+    {
+        return Some(t.clone());
+    }
+    let t = texture(device, size, DXGI_FORMAT_R8G8B8A8_UNORM).ok()?;
+    *held = Some((t.clone(), size));
+    Some(t)
+}
 
 #[repr(C)]
 struct CreateDenoiser {
@@ -837,7 +873,7 @@ fn create(size: [u32; 2]) -> Result<ffx::Context, String> {
         max_render: size,
         signal_flags: SIGNAL_INDIRECT_SPECULAR,
         checkerboard_flags: 0,
-        flags: 0,
+        flags: if debug_view() { ENABLE_DEBUGGING } else { 0 },
     };
     let mut handle = std::ptr::null_mut();
     // SAFETY: descriptions alive for the call.
@@ -1132,6 +1168,22 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         frame: ctx.frame,
         flags: if reset { DISPATCH_RESET } else { 0 },
     };
+    let debug = debug_view().then(|| debug_texture(device, [size[0] * 2, size[1] * 2])).flatten();
+    let mut debug_desc = debug.as_ref().map(|t| DispatchDebugView {
+        header: Header::new(DISPATCH_DEBUG_VIEW),
+        output: ffx::resource(t, state),
+        output_size: [size[0] * 2, size[1] * 2],
+        mode: 0,
+        viewport: 0,
+    });
+    if let Some(d) = debug_desc.as_mut() {
+        signal_desc.header.next = &mut d.header;
+    }
+    #[cfg(feature = "diagnostics")]
+    let what = format!(
+        "frame {} reset {} jitter {:?} motion_to_uv {:?} camera_delta {:?} camera_at {:?} view {:?} projection {:?}",
+        ctx.frame, reset, desc.jitter, motion_to_uv, desc.camera_delta, cam.at, cam.view, cam.projection
+    );
     let mut handle = ctx.handle;
     // SAFETY: our context, an open list and live resources described as they stand.
     let result = unsafe { (api.dispatch)(&mut handle, &desc.header) };
@@ -1144,6 +1196,15 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         return true;
     }
     uav_barrier(list);
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut inputs = vec![("title-filtered", output, 0x8, false), ("rr-raw", signal, 0x8, true), ("rr-depth", lin, 0x8, true),
+            ("rr-motion", mvs, 0x8, true), ("rr-normals", nrm, 0x8, true), ("rr-specular", spc, 0x8, true), ("rr-denoised", denoised, 0x8, true)];
+        if let Some(t) = debug.as_ref() {
+            inputs.push(("rr-debug", t, 0x8, true));
+        }
+        crate::passrec::fsrrr(list, "before-composite", what, &inputs);
+    }
 
     // The composite into the title's result.
     let split = if flag("LARP_FSR_RR_SPLIT").unwrap_or(false) { size[0] } else { 0 };
@@ -1159,7 +1220,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     }
     uav_barrier(list);
     #[cfg(feature = "diagnostics")]
-    crate::passrec::fsrrr(list, signal, denoised, output, normals, specular);
+    crate::passrec::fsrrr(list, "after-composite", String::new(), &[("rr-composite", output, 0x8, false), ("title-normals", normals, 0x40, false), ("title-f0", specular, 0x40, false)]);
     let n = DENOISED.fetch_add(1, Relaxed) + 1;
     if n == 1 {
         tracing::info!(?size, ?motion_to_uv, linear_depth_before = depth_was.is_some(), "FSR Ray Regeneration: first frame denoised");

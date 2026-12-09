@@ -147,7 +147,7 @@ fn read_config() -> Option<Config> {
         watch,
         fsrrr,
         first: var("LARP_RECORD_FIRST", 4u32).max(1),
-        copies: var("LARP_RECORD_COPIES", 64u32).max(if fsrrr { 5 } else { 0 }),
+        copies: var("LARP_RECORD_COPIES", 64u32).max(if fsrrr { 24 } else { 0 }),
         consts: var("LARP_RECORD_CONSTANTS", 512u32),
         ring: mb("LARP_RECORD_RING_MB", 2048),
         flash: std::env::var_os("LARP_RECORD_FLASH").is_some_and(|v| v == "1"),
@@ -161,7 +161,7 @@ fn read_config() -> Option<Config> {
     let mut watched: Vec<String> =
         c.watch.iter().map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" })).collect();
     if c.fsrrr {
-        watched.push("fsrrr (one frame per capture)".to_owned());
+        watched.push(format!("fsrrr ({FSRRR_FRAMES} frames per capture)"));
     }
     tracing::debug!(
         "pass recorder (LARP_RECORD): watching {}; the first {} executions of each a frame in full; {} frames kept, \
@@ -1006,40 +1006,40 @@ fn copy_texture(
     copy
 }
 
-/// Record the reflection stages and material inputs from a single dispatch after F8 arms the recorder.
-pub(crate) fn fsrrr(
-    list: &HostList,
-    signal: &ID3D12Resource,
-    denoised: &ID3D12Resource,
-    output: &ID3D12Resource,
-    normals: &ID3D12Resource,
-    specular: &ID3D12Resource,
-) {
+/// Frames of the reflection denoiser a snapshot records (consecutive, from the first after F8).
+const FSRRR_FRAMES: u64 = 4;
+
+/// The reflection denoiser's textures at one point of a frame (`stage`), for the
+/// [`FSRRR_FRAMES`] frames after F8 arms the recorder (`LARP_RECORD=fsrrr`). `what`: the frame's
+/// numbers (camera, jitter, motion), into the index. Each texture: its place, the texture, the
+/// legacy state it stands in, and whether that is a UAV of ours.
+pub(crate) fn fsrrr(list: &HostList, stage: &str, what: String, textures: &[(&str, &ID3D12Resource, u32, bool)]) {
     let Some(c) = config().filter(|c| c.fsrrr) else { return };
     if !TOGGLE.load(Relaxed) {
         return;
     }
     let record_frame = crate::queue::presented() + 1;
-    if FSRRR_FRAME.compare_exchange(0, record_frame, Relaxed, Relaxed).is_err() {
+    let first = match FSRRR_FRAME.compare_exchange(0, record_frame, Relaxed, Relaxed) {
+        Ok(_) => record_frame,
+        Err(first) => first,
+    };
+    if record_frame < first || record_frame >= first + FSRRR_FRAMES {
         return;
     }
     let id = NEXT.fetch_add(1, Relaxed);
     let list_id = list.id();
-    let copies = [
-        ("rr-raw", signal, 0x8, true),
-        ("rr-denoised", denoised, 0x8, true),
-        ("rr-composite", output, 0x8, false),
-        ("rr-gloss-normals", normals, 0x40, false),
-        ("rr-specular-f0", specular, 0x40, false),
-    ].into_iter().map(|(place, texture, state, legacy_uav)| {
-        copy_texture(list, c, texture, texture.as_raw() as usize, Some(state), false, legacy_uav, "out", place.to_owned(), 0, id, record_frame)
-    }).collect();
+    let copies = textures
+        .iter()
+        .map(|&(place, texture, state, legacy_uav)| {
+            copy_texture(list, c, texture, texture.as_raw() as usize, Some(state), false, legacy_uav, "out", place.to_owned(), 0, id, record_frame)
+        })
+        .collect();
     let mut pending = lock(&PENDING);
     let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
     execs.push(Exec {
         id,
-        program: "compute:fsrrr".to_owned(),
-        what: "reflection stages after composite".to_owned(),
+        program: format!("compute:fsrrr-{stage}"),
+        what,
         list: list_id,
         pos: execs.len() as u32,
         record_frame,
@@ -1284,7 +1284,7 @@ pub(crate) fn presented(frame: u64) {
             toggle_off(frame, "the session's bytes on disk reached LARP_RECORD_TOGGLE_GB");
         } else if c.fsrrr && c.watch.is_empty() {
             let captured = FSRRR_FRAME.load(Relaxed);
-            if captured != 0 && frame >= captured + RING_FRAMES as u64 {
+            if captured != 0 && frame >= captured + FSRRR_FRAMES + RING_FRAMES as u64 {
                 toggle_off(frame, "the reflection snapshot was recorded");
             }
         }
