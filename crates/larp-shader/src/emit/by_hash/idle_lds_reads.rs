@@ -61,4 +61,16 @@
     0x6871d6e4b3ac9a10, // CS_TransmissionVolumetrics (fallback)
     0xa10179ab7eda0dc3, // CS_TransmissionVolumetrics_VolumePortalsOnly (fallback)
     0x926c46bab3b86bd6, // CS_TransmissionVolumetricsSubmerged (fallback)
+    // Reads seen out of the group's memory on a host (an LDS fault in an Aftermath capture),
+    // each from lanes outside EXEC (frontier 96e6ddc, larp PR #4059):
+    // - CS_CullWaterPatchesUsingCalmingInfo, and the plane-shot program (a read past the
+    //   group's 131 dwords).
+    // - TemporalResolve1_Alpha: a read of the group's uint[385] followed by a select that keeps
+    //   the value only in the lanes that run.
+    // - CS_CalcRTClassificationListCounts: the same form on the group's uint[929], in two
+    //   captures; its raster sibling eae3498e6553afa8 is above.
+    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
+    0xbad01f53f53248e5, // plane-shot
+    0x34992f2b65a789a5, // TemporalResolve1_Alpha
+    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
 ]
