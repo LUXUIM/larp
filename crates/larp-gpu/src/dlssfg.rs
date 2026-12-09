@@ -387,6 +387,12 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+/// The title's camera as the source reads it on the calling thread (a
+/// recording thread of the title's), if there is a source.
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {

@@ -66,7 +66,8 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_WARM_MANIFEST",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// (`LARP_FSR_RR*`: the reflection denoiser runs after the title's passes and changes no pipeline.)
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FSR_RR"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -4562,6 +4562,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        self.ray_regeneration(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7375,11 +7376,53 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            self.ray_regeneration(list, p);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true
+    }
+
+    /// The title texture a table entry names: entry `entry` of the table at root `slot`
+    /// (`t<slot>+<entry>` in a pass record).
+    fn table_texture(&self, compute: bool, slot: u8, entry: u32) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(entry) * 32)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) if r != 0 => Some(r),
+            _ => None,
+        }
+    }
+
+    /// FSR Ray Regeneration (`crate::fsrrr`, `LARP_FSR_RR=1`): after the dispatch of `p` just
+    /// recorded on `list`, what the denoiser takes from the title's reflection passes.
+    fn ray_regeneration(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::fsrrr::on() {
+            return;
+        }
+        let Some(hash) = p.stages.first().map(|s| s.shader.hash.as_str()) else { return };
+        if hash == crate::fsrrr::BUDGET {
+            if let Some(depth) = self.table_texture(true, 1, 6) {
+                crate::fsrrr::note_depth(depth);
+            }
+        } else if hash == crate::fsrrr::SPATIAL {
+            let t = |slot: u8, entry: u32| self.table_texture(true, slot, entry).unwrap_or(0);
+            let inputs = crate::fsrrr::Inputs {
+                noisy: t(1, 8),
+                hit: t(1, 7),
+                output: t(1, 9),
+                normals: t(0, 115),
+                specular: t(0, 83),
+                motion: t(0, 66),
+            };
+            if crate::fsrrr::after_spatial(list, &inputs) {
+                self.after_foreign(list);
+            }
+        }
     }
 }
 
