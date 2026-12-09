@@ -1547,11 +1547,11 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
     // SAFETY: a live resource.
     let od = unsafe { output.GetDesc() };
     let format = readable(od.Format);
-    let format_ok = if packed {
-        matches!(od.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
-    } else {
-        matches!(format, DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT)
-    };
+    // The float result too is R9G9B9E5 in an R32_UINT texture on the host (`crate::formatviews`):
+    // the console's view of it converts the pass's floats on store.
+    let as_words = matches!(od.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS);
+    let format_ok = as_words
+        || (!packed && matches!(format, DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT));
     if !format_ok || od.Width != u64::from(c.size[0]) || od.Height != c.size[1] {
         skip_bypass(&format!(
             "its result is {}x{} {:?} (packed {packed}), the composite {}x{}",
@@ -1566,7 +1566,7 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
             return false;
         }
     };
-    let made = if packed { &passes.1 } else { &passes.0 };
+    let made = if as_words { &passes.1 } else { &passes.0 };
     let heap = match next_heap(device) {
         Ok(h) => h,
         Err(e) => {
@@ -1585,7 +1585,7 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
     let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
     srv(device, &normals, at(0));
     srv(device, &composed, at(1));
-    if packed {
+    if as_words {
         uav_as(device, &output, DXGI_FORMAT_R32_UINT, at(2));
     } else {
         uav(device, &output, at(2));
