@@ -287,6 +287,15 @@ fn motion_factor() -> f32 {
     })
 }
 
+/// A factor on the hit distance taken from the Y channel (`LARP_FSR_RR_HIT_SCALE`, default 1):
+/// 0.01 if the title stores it in centimetres.
+fn hit_scale() -> f32 {
+    static S: OnceLock<f32> = OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("LARP_FSR_RR_HIT_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0)
+    })
+}
+
 /// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 0 the Y channel of the title's
 /// per-ray buffer (`t1+2`, default, `ray`: infinite where the ray missed, 0 where none was
 /// traced; the denoiser's virtual hit positions were noise with the X channel), 3 its X channel
@@ -489,7 +498,8 @@ cbuffer Constants : register(b0) {
     uint flags;
     float rough_cut;
     float rough_scale;
-    float2 pad;
+    float hit_scale;
+    float pad;
 };
 Texture2D<float3> noisy : register(t0);
 Texture2D<float2> hit : register(t1);
@@ -548,7 +558,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (isinf(h) && h > 0.0 && any(c > 0.0)) {
             a = 65504.0;
         } else if (isfinite(h) && h > 0.0) {
-            a = (flags & 2u) != 0u ? 65504.0 : min(h, 65504.0);
+            a = (flags & 2u) != 0u ? 65504.0 : min(h * hit_scale, 65504.0);
         }
     } else {
         float h = hit[id.xy].x;
@@ -964,7 +974,7 @@ fn tune(api: &ffx::Api, handle: ffx::Context) {
             None => format!("{name} {default}"),
         });
     }
-    tracing::info!(rough_scale = rough_scale(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
+    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1137,7 +1147,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         u32::from(depth_was.is_some()) | (u32::from(hit_source() == 2) << 1) | (u32::from(hit_source() == 0) << 2),
         bits(cut[1]),
         bits(rough_scale()),
-        0,
+        bits(hit_scale()),
         0,
     ];
     // SAFETY: an open list, our heap, root signature and pipeline.
