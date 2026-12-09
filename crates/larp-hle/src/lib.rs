@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+pub mod fov;
 pub mod hookguard;
 pub mod graphnodes;
 mod joinwake;
