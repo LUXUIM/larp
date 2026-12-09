@@ -234,6 +234,7 @@ pub fn run(
     crate::hooks::tint_lookup_exit(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
+    larp_gpu::fsrrr::set_title(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget).map_err(anyhow::Error::msg)?;

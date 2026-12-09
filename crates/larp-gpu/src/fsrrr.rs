@@ -220,6 +220,72 @@ pub(crate) fn note_vectors(scale: [f32; 2], render: [u32; 2]) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The title's own temporal pass on the reflections
+
+/// The title's image base, for the build whose reflection settings are known (0: another build).
+static TITLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title at `base` is the build of BLAKE3 `blake3_hex`. Call before the title runs.
+pub fn set_title(blake3_hex: &str, base: usize) {
+    if blake3_hex.starts_with("b99f876b74d4a77f") {
+        TITLE.store(base, Relaxed);
+    }
+}
+
+/// `.data` of build b99f876b (sov87/larp-rt-ultra `docs/IMPLEMENTATION_GUIDE.md`, its DLSS-RR
+/// pass-through column): the title's stochastic-reflection temporal pass, read every frame. With
+/// the denoiser's own history in front of it, the title's history (up to 8 frames, a 5% least
+/// blend) lags the reflections behind any motion: one sample, a ramp of one frame, 40% least.
+/// Each with its stock value, which must be there (or ours) before anything is written.
+const TEMPORAL: [(usize, u32, u32); 6] = [
+    (0x06B4_DF18, 2, 1),                                 // sample cap (i32)
+    (0x06B4_DF1C, 2, 1),                                 // sample cap, second (i32)
+    (0x06B4_DF48, 0x4100_0000, 0x3F80_0000),             // ramp, frames (8.0 -> 1.0)
+    (0x06B4_DF40, 0x3D4C_CCCD, 0x3ECC_CCCD),             // least blend (0.05 -> 0.40)
+    (0x06B4_DF00, 0x3CCC_CCCD, 0x3E19_999A),             // blend bounds (0.025 -> 0.15)
+    (0x06B4_DF04, 0x3D4C_CCCD, 0x3E99_999A),             // (0.05 -> 0.30)
+];
+
+/// Sets the title's reflection temporal pass for the denoiser (`LARP_FSR_RR_TEMPORAL=0`: left
+/// as it is). The title rewrites the caps when its reflection settings reset: set every frame.
+fn temporal_for_denoiser() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| flag("LARP_FSR_RR_TEMPORAL").unwrap_or(true)) {
+        return;
+    }
+    let base = TITLE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    if REFUSED.load(Relaxed) {
+        return;
+    }
+    // SAFETY: writable `.data` of the verified build's mapped image, read by the title every
+    // frame; four-byte aligned words.
+    unsafe {
+        for &(rva, stock, ours) in &TEMPORAL {
+            let word = (base + rva) as *mut u32;
+            let now = word.read_volatile();
+            if now == ours {
+                continue;
+            }
+            if now != stock {
+                REFUSED.store(true, Relaxed);
+                tracing::warn!(rva = format_args!("{rva:#x}"), now = format_args!("{now:#x}"), stock = format_args!("{stock:#x}"),
+                    "FSR Ray Regeneration: the title's reflection temporal setting is not its stock value; left alone");
+                return;
+            }
+            word.write_volatile(ours);
+        }
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!("FSR Ray Regeneration: the title's reflection temporal pass set to one frame (LARP_FSR_RR_TEMPORAL=0: as it was)");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The camera
 
 #[derive(Clone, Copy)]
@@ -263,6 +329,16 @@ fn camera() -> Option<Camera> {
         let projection = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         Some(Camera { view, projection, right, up, back, at, scale: [sx, sy] })
     });
+    static FRESH: AtomicU64 = AtomicU64::new(0);
+    static STALE: AtomicU64 = AtomicU64::new(0);
+    let (fresh, stale) = if made.is_some() {
+        (FRESH.fetch_add(1, Relaxed) + 1, STALE.load(Relaxed))
+    } else {
+        (FRESH.load(Relaxed), STALE.fetch_add(1, Relaxed) + 1)
+    };
+    if fresh + stale == 600 {
+        tracing::info!(fresh, stale, "FSR Ray Regeneration: of the first 600 frames, cameras read on the recording thread / the last one again");
+    }
     let mut last = LAST_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_some() {
         *last = made;
@@ -719,6 +795,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     }
     let ctx = context.as_mut().expect("made above");
 
+    temporal_for_denoiser();
     crate::cardzones::own(list, "layer: FSR Ray Regeneration");
     // The title's filter wrote what we read and overwrite.
     uav_barrier(list);
