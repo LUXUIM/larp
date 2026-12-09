@@ -422,7 +422,8 @@ cbuffer Constants : register(b0) {
     float3 back;
     uint flags;
     float rough_cut;
-    float3 pad;
+    float rough_scale;
+    float2 pad;
 };
 Texture2D<float3> noisy : register(t0);
 Texture2D<float2> hit : register(t1);
@@ -501,7 +502,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Rough pixels (no reflection ray, the title fills them in) a material of their own, so that
     // nothing of them mixes into the traced ones.
     float material = rough > rough_cut ? 1.0 : 0.0;
-    o_normals[id.xy] = float4(octahedron(n), rough, material);
+    // The roughness the denoiser filters by (`LARP_FSR_RR_ROUGH_SCALE`): a lower one keeps its
+    // kernel narrower on glossy paint and glass.
+    o_normals[id.xy] = float4(octahedron(n), saturate(rough * rough_scale), material);
 
     float3 f0 = g_specular[full].rgb;
     float3 x2 = f0 * f0;
@@ -819,7 +822,72 @@ fn create(size: [u32; 2]) -> Result<ffx::Context, String> {
         ));
     }
     tracing::info!(?size, versions = ?ffx::versions(ffx::Library::Amd, CREATE_DENOISER), "FSR Ray Regeneration: denoiser context made");
+    tune(api, handle);
     Ok(handle)
+}
+
+const CONFIGURE_KEYVALUE: u64 = 0x0005_0021;
+const QUERY_DEFAULT_KEYVALUE: u64 = 0x0005_0081;
+
+/// `ffxConfigureDescDenoiserKeyValue` and `ffxQueryDescDenoiserGetDefaultKeyValue` (one layout).
+#[repr(C)]
+struct KeyValue {
+    header: Header,
+    key: u64,
+    count: u64,
+    data: *mut c_void,
+}
+
+/// The denoiser's tunable settings (`FfxApiConfigureDenoiserKey`) and the switch that overrides each.
+const KEYS: [(u64, &str, &str); 6] = [
+    (1, "cross bilateral normal strength", "LARP_FSR_RR_NORMAL"),
+    (2, "stability bias", "LARP_FSR_RR_STABILITY"),
+    (3, "max radiance", "LARP_FSR_RR_MAX_RADIANCE"),
+    (4, "radiance clip std k", "LARP_FSR_RR_CLIP_K"),
+    (5, "gaussian kernel relaxation", "LARP_FSR_RR_KERNEL"),
+    (6, "disocclusion threshold", "LARP_FSR_RR_DISOCCLUSION"),
+];
+
+/// The roughness the denoiser is given, as a part of the title's (`LARP_FSR_RR_ROUGH_SCALE`,
+/// 0.1 to 1; `LARP_FSR_RR_SHARP=1` without it: 0.75).
+fn rough_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let asked = std::env::var("LARP_FSR_RR_ROUGH_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let sharp = flag("LARP_FSR_RR_SHARP").unwrap_or(false);
+        asked.filter(|v| (0.1..=1.0).contains(v)).unwrap_or(if sharp { 0.75 } else { 1.0 })
+    })
+}
+
+/// Logs the denoiser's defaults and sets what the switches ask: each key's own switch (a number),
+/// else with `LARP_FSR_RR_SHARP=1` half the default kernel relaxation and stability bias.
+fn tune(api: &ffx::Api, handle: ffx::Context) {
+    let sharp = flag("LARP_FSR_RR_SHARP").unwrap_or(false);
+    let mut lines = Vec::new();
+    for (key, name, switch) in KEYS {
+        let mut default = f32::NAN;
+        let mut query = KeyValue { header: Header::new(QUERY_DEFAULT_KEYVALUE), key, count: 1, data: (&raw mut default).cast() };
+        let mut h = handle;
+        // SAFETY: our context; the query writes one float.
+        let queried = unsafe { (api.query)(&mut h, &mut query.header) } == ffx::OK;
+        let asked = std::env::var(switch).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+        let want = asked.or_else(|| (sharp && queried && matches!(key, 2 | 5)).then_some(default * 0.5));
+        let mut set = None;
+        if let Some(mut value) = want {
+            let mut configure = KeyValue { header: Header::new(CONFIGURE_KEYVALUE), key, count: 1, data: (&raw mut value).cast() };
+            let mut h = handle;
+            // SAFETY: our context; the description is read during the call.
+            let result = unsafe { (api.configure)(&mut h, &configure.header) };
+            let _ = &mut configure;
+            set = Some((value, result));
+        }
+        lines.push(match set {
+            Some((v, r)) if r == ffx::OK => format!("{name} {v} (default {default})"),
+            Some((v, r)) => format!("{name} {v} refused ({r}; default {default})"),
+            None => format!("{name} {default}"),
+        });
+    }
+    tracing::info!(rough_scale = rough_scale(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -975,7 +1043,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         bits(cam.back[2]),
         u32::from(depth_was.is_some()),
         bits(cut[1]),
-        0,
+        bits(rough_scale()),
         0,
         0,
     ];
