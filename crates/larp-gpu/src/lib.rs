@@ -123,6 +123,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+mod sessionwatch;
 pub mod shader_cache;
 pub mod cache_clean;
 /// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`).
