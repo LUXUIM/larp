@@ -613,8 +613,15 @@ cbuffer Constants : register(b0) {
     float rough_to;
     uint split_x;
     uint mode;
-    float2 pad;
+    float sharpen;
+    uint upscale;
 };
+
+// Catmull-Rom weight at `t` texels.
+float catmull_rom(float t) {
+    t = abs(t);
+    return t < 1.0 ? (1.5 * t - 2.5) * t * t + 1.0 : (t < 2.0 ? ((-0.5 * t + 2.5) * t - 4.0) * t + 2.0 : 0.0);
+}
 Texture2D<float4> g_normals : register(t0);
 Texture2D<float> g_depth : register(t1);
 RWTexture2D<float4> denoised : register(u0);
@@ -637,45 +644,80 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (w <= 0.0) {
         return;
     }
-    // The guide was taken at even full-resolution texels. Align the reconstruction to those
-    // samples and reject neighbors across depth, normal or roughness discontinuities.
+    // The guide was taken at even full-resolution texels: half texel i sits at full texel 2i, so
+    // a pixel lies 0 or half a texel past `base` on each axis. A 4x4 neighbourhood, each tap
+    // rejected across depth, normal or roughness discontinuities, gives three reconstructions:
+    // bilinear (the reference), Catmull-Rom (sharper; `upscale` 1) clamped to the nearest taps'
+    // range so that it cannot ring, and a wide tent the result is pushed away from (`sharpen`,
+    // limited to the 3x3 range around the pixel so that it cannot overshoot or lift noise
+    // beyond what the denoiser left).
     int2 base = int2(id.xy / 2);
     int2 hi = int2(width, height) / 2 - 1;
     float2 fraction = float2(id.xy & 1u) * 0.5;
     float depth = g_depth[id.xy];
     float3 normal = oct24(surface.gba);
     float depth_tolerance = max(0.02, abs(depth) * 0.02);
-    float3 radiance = 0.0;
-    float weight = 0.0;
+    float3 near_sum = 0.0;
+    float near_weight = 0.0;
+    float3 cubic_sum = 0.0;
+    float cubic_weight = 0.0;
+    float3 wide_sum = 0.0;
+    float wide_weight = 0.0;
     float surface_weight = 0.0;
+    float3 low = 65504.0;
+    float3 high = 0.0;
+    float3 low_wide = 65504.0;
+    float3 high_wide = 0.0;
     [unroll]
-    for (uint tap = 0; tap < 4; ++tap) {
-        int2 offset = int2(tap & 1u, tap >> 1u);
-        float2 spatial = lerp(1.0 - fraction, fraction, float2(offset));
-        float k = spatial.x * spatial.y;
-        if (k > 0.0) {
-            int2 sample_at = min(base + offset, hi);
+    for (int j = -1; j <= 2; ++j) {
+        [unroll]
+        for (int i = -1; i <= 2; ++i) {
+            float2 d = float2(i, j) - fraction;
+            float kb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y));
+            float kc = catmull_rom(d.x) * catmull_rom(d.y);
+            float kw = max(0.0, 1.0 - abs(d.x) * 0.5) * max(0.0, 1.0 - abs(d.y) * 0.5);
+            int2 sample_at = clamp(base + int2(i, j), int2(0, 0), hi);
             int2 guide_at = sample_at * 2;
             float4 sample_surface = g_normals[guide_at];
-            float similarity = dot(normal, oct24(sample_surface.gba));
-            k *= smoothstep(0.90, 0.99, similarity);
-            k *= saturate(1.0 - abs(surface.r - sample_surface.r) / 0.15);
+            float e = smoothstep(0.90, 0.99, dot(normal, oct24(sample_surface.gba)));
+            e *= saturate(1.0 - abs(surface.r - sample_surface.r) / 0.15);
             float dz = abs(depth - g_depth[guide_at]);
-            k *= isfinite(dz) ? saturate(1.0 - dz / depth_tolerance) : 0.0;
-            surface_weight += k;
+            e *= isfinite(dz) ? saturate(1.0 - dz / depth_tolerance) : 0.0;
+            surface_weight += kb * e;
             bool usable = mode == 1u || signal[sample_at].a > 0.0;
             float3 r = mode == 1u ? signal[sample_at].rgb : denoised[sample_at].rgb;
-            if (usable && k > 0.0 && all(isfinite(r))) {
-                radiance += k * max(r, 0.0);
-                weight += k;
+            if (!usable || e <= 0.0 || !all(isfinite(r))) {
+                continue;
+            }
+            r = max(r, 0.0);
+            cubic_sum += kc * e * r;
+            cubic_weight += kc * e;
+            wide_sum += kw * e * r;
+            wide_weight += kw * e;
+            if (kb > 0.0) {
+                near_sum += kb * e * r;
+                near_weight += kb * e;
+                low = min(low, r);
+                high = max(high, r);
+            }
+            if (abs(d.x) <= 1.5 && abs(d.y) <= 1.5) {
+                low_wide = min(low_wide, r);
+                high_wide = max(high_wide, r);
             }
         }
     }
-    if (weight <= 0.001) {
+    if (near_weight <= 0.001) {
         return;
     }
+    float3 radiance = near_sum / near_weight;
+    if (upscale == 1u && cubic_weight > 0.25) {
+        radiance = clamp(cubic_sum / cubic_weight, low, high);
+    }
+    if (sharpen > 0.0 && wide_weight > 0.001) {
+        radiance = clamp(radiance + sharpen * (radiance - wide_sum / wide_weight), low_wide, high_wide);
+    }
     float3 title = output[id.xy];
-    output[id.xy] = lerp(title, radiance / weight, w * saturate(weight / max(surface_weight, weight)));
+    output[id.xy] = lerp(title, radiance, w * saturate(near_weight / max(surface_weight, near_weight)));
 }
 "#;
 
@@ -946,6 +988,20 @@ fn rough_scale() -> f32 {
     })
 }
 
+/// How the half-size result is brought to full size (`LARP_FSR_RR_UPSCALE`: `cubic`, the
+/// default, or `bilinear`) and how far it is pushed from its wide local mean
+/// (`LARP_FSR_RR_UPSHARP`, 0 to 1; `LARP_FSR_RR_SHARP=1` without it: 0.35).
+fn upscale() -> (u32, f32) {
+    static UPSCALE: OnceLock<(u32, f32)> = OnceLock::new();
+    *UPSCALE.get_or_init(|| {
+        let cubic = !matches!(std::env::var("LARP_FSR_RR_UPSCALE").ok().as_deref().map(str::trim), Some("bilinear"));
+        let asked = std::env::var("LARP_FSR_RR_UPSHARP").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let sharp = flag("LARP_FSR_RR_SHARP").unwrap_or(false);
+        let amount = asked.filter(|v| (0.0..=1.0).contains(v)).unwrap_or(if sharp { 0.35 } else { 0.0 });
+        (u32::from(cubic), amount)
+    })
+}
+
 /// Logs the denoiser's defaults and sets what the switches ask: each key's own switch (a number),
 /// else with `LARP_FSR_RR_SHARP=1` half the default kernel relaxation and stability bias.
 fn tune(api: &ffx::Api, handle: ffx::Context) {
@@ -974,7 +1030,7 @@ fn tune(api: &ffx::Api, handle: ffx::Context) {
             None => format!("{name} {default}"),
         });
     }
-    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
+    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), upscale = ?upscale(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1232,7 +1288,8 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
 
     // The composite into the title's result.
     let split = if flag("LARP_FSR_RR_SPLIT").unwrap_or(false) { size[0] } else { 0 };
-    let compose: [u32; 8] = [size[0] * 2, size[1] * 2, bits(cut[0]), bits(cut[1]), split, view_mode(), 0, 0];
+    let (upscale, sharpen) = upscale();
+    let compose: [u32; 8] = [size[0] * 2, size[1] * 2, bits(cut[0]), bits(cut[1]), split, view_mode(), bits(sharpen), upscale];
     // SAFETY: as the guide pass; the denoiser left the list with heaps of its own.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
