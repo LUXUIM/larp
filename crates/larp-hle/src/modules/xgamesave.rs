@@ -918,16 +918,69 @@ fn enqueue_work(job: impl FnOnce() + Send + 'static) {
                 };
                 if let Some(job) = job {
                     job();
+                    let mut left = PENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        PENDING.1.notify_all();
+                    }
                 }
             }
         });
     });
+    *PENDING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     WORKER
         .queue
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back(Box::new(job));
     WORKER.ready.notify_one();
+}
+
+
+#[cfg(test)]
+mod written_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn written_waits_for_queued_saves() {
+        static DONE: AtomicBool = AtomicBool::new(false);
+        enqueue_work(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            DONE.store(true, Ordering::SeqCst);
+        });
+        written();
+        assert!(DONE.load(Ordering::SeqCst), "written() returned before the queued save ran");
+        assert_eq!(*PENDING.0.lock().unwrap(), 0);
+    }
+}
+
+/// Jobs handed to the save worker and not finished yet ([`enqueue_work`]), and the signal
+/// that the count reached zero ([`written`]).
+static PENDING: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Waits (10 s at most) until every save call handed to the worker so far is done: called
+/// where the process ends, so an autosave written in the background is on the disk before
+/// it does. Ported from SASKOMANDO/SAS-CNF-LARP-LAUNCHER 1.5 (`xgamesave::written`, after
+/// thanos-larp's background saves).
+pub fn written() {
+    const MOST: std::time::Duration = std::time::Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let mut left = PENDING.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *left == 0 {
+        return;
+    }
+    let at_start = *left;
+    while *left > 0 {
+        let Some(room) = MOST.checked_sub(started.elapsed()) else { break };
+        left = PENDING.1.wait_timeout(left, room).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    tracing::info!(
+        at_start,
+        left = *left,
+        ms = started.elapsed().as_millis() as u64,
+        "game save: waited for the saves in the background before the process ends"
+    );
 }
 
 struct AsyncCall {

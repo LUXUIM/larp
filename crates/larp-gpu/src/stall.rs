@@ -155,6 +155,8 @@ pub(crate) struct Noted {
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
+    /// With the hitch line on (`LARP_HITCH_MS`): its counter of this wait and when it began.
+    timed: Option<(crate::hitch::K, std::time::Instant)>,
 }
 
 /// The profiler's zone of `what`.
@@ -181,6 +183,9 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let Some((k, since)) = self.timed {
+            crate::hitch::add(k, since.elapsed().as_micros() as u64);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -194,8 +199,13 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let timed = if crate::hitch::on() {
+        crate::hitch::wait_counter(what).map(|k| (k, std::time::Instant::now()))
+    } else {
+        None
+    };
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, zone, timed };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -203,7 +213,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), zone, timed }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

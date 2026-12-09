@@ -18,7 +18,11 @@ use larp_game::hooks::{Function, Weather};
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
 
-const POST_MISSION_GRACE_SEC: f32 = 15.0;
+// A mission that leaves its scripted weather pinned is released like any other orphaned lock,
+// but only after the same free-roam window: 15 s cut a mission's hurricane off mid-escape
+// (Retest Freddie's Defenses ends while the player is still driving out of it). From
+// AGVibecoder/Kestrel pull request 6.
+const POST_MISSION_GRACE_SEC: f32 = 120.0;
 const POST_SAVE_GRACE_SEC: f32 = 30.0;
 const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
 const RECENT_WINDOW: Duration = Duration::from_secs(600);
@@ -1080,9 +1084,13 @@ extern "system" fn hook_update_dynamic() {
             }
 
             // Fix 7: Free-roam orphaned-lock / freeze watchdog.
+            // A transition already running is the title itself moving the weather on:
+            // releasing the pin under it makes the change abrupt, so it is left alone until
+            // the transition has finished (Kestrel pull request 6).
             let has_lock = force_type >= 0 || frozen != 0;
             let in_freeroam = on_mission == 0
                 && active_presets == 0
+                && over_type == -1
                 && !release_in_flight
                 && !script_trans_active;
             if has_lock && in_freeroam {
@@ -1163,7 +1171,13 @@ pub fn install(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
     let same = |rva: usize, want: &[u8]| unsafe {
         std::slice::from_raw_parts((base + rva) as *const u8, want.len()) == want
     };
-    if !same(p.rva, p.old) || !entries.iter().all(|f| same(f.rva, f.entry)) {
+    // The overtime persist rewrite (honour `bPersist` instead of the title's hardcoded 1) ends a
+    // mission's scripted weather as soon as its timed transition completes: the hurricane of
+    // Retest Freddie's Defenses was gone 20 s after it began (Kestrel pull request 6). Left
+    // out unless `LARP_WEATHER_PERSIST_PATCH=1`; leaked locks are still released by the
+    // free-roam watchdog, which is what this module is for.
+    let persist_patch = std::env::var("LARP_WEATHER_PERSIST_PATCH").is_ok_and(|s| s.trim() == "1");
+    if (persist_patch && !same(p.rva, p.old)) || !entries.iter().all(|f| same(f.rva, f.entry)) {
         tracing::warn!("weather: a site does not match; nothing placed");
         return Ok(());
     }
@@ -1248,7 +1262,7 @@ pub fn install(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
 
     // Install the independent byte patch last so only detours need rolling back.
     // SAFETY: the exact mapped build is still stopped and patch checks the bytes.
-    if let Err(e) = unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+    if persist_patch && let Err(e) = unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
         rollback(base, &placed)?;
         tracing::warn!(
             "weather: overtime persist patch at title+{:#x} was skipped: {e}",
@@ -1257,7 +1271,10 @@ pub fn install(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    tracing::info!("weather: dynamic weather and season fixes installed");
+    tracing::info!(
+        persist_patch,
+        "weather: dynamic weather and season fixes installed (persist patch only with LARP_WEATHER_PERSIST_PATCH=1)"
+    );
     Ok(())
 }
 

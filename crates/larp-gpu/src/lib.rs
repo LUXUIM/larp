@@ -27,6 +27,7 @@ mod byteviews;
 mod pix;
 mod made;
 mod heaps;
+mod hitch;
 mod bufahead;
 mod hoststall;
 mod sparse;

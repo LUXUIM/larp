@@ -80,6 +80,9 @@ pub(crate) struct Pending {
     preload_resident: AtomicBool,
     /// Ensures `created::note_hot` is called at most once per `Pending`.
     hot_noted: AtomicBool,
+    /// When a draw first found it not made under `LARP_PIPELINE_SKIP_MS` ([`skips`]): its
+    /// draws are dropped from then until the cap, then waited for as before.
+    skip_from: OnceLock<Instant>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -125,6 +128,7 @@ impl Pending {
             base: None,
             preload_resident: AtomicBool::new(false),
             hot_noted: AtomicBool::new(false),
+            skip_from: OnceLock::new(),
         }
     }
 
@@ -148,6 +152,7 @@ impl Pending {
             base: Some(base.clone()),
             preload_resident: AtomicBool::new(false),
             hot_noted: AtomicBool::new(false),
+            skip_from: OnceLock::new(),
         }
     }
 
@@ -771,6 +776,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let _hitch = crate::hitch::Timed::new(crate::hitch::K::PipelineWaits, crate::hitch::K::PipelineWaitUs);
         start(p, REQUESTED);
         // (`LARP_CULL_FIRST`) The culling chain waits however long its
         // pipeline takes: a dropped one leaves indirect draws with another
@@ -803,7 +809,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 }
                 BudgetedWait::DefaultPath => {
-                    if waits_for_all() {
+                    if skips(p) {
+                        // `LARP_PIPELINE_SKIP_MS`: the draw is dropped while a worker makes
+                        // the pipeline (queued ahead by `start` above).
+                    } else if waits_for_all() {
                         wait_for(p, frame);
                     } else {
                         wait(p, frame);
@@ -816,6 +825,68 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// `LARP_PIPELINE_SKIP_MS=<ms>` (off unless set): in play, a draw whose graphics pipeline
+/// is not made yet is dropped, not waited for, until `<ms>` after the first such draw;
+/// from then on its draws wait for it as before. The pipeline is made by a worker
+/// meanwhile, so the frame goes on without that draw instead of standing until the driver
+/// has compiled it (mesh and pixel pairs took 0.4 to 0.6 s in play on an RX 7900 XTX).
+/// Never for a pipeline whose loss lasts ([`Pending::lasting`]: compute, the bake), never
+/// while the title is held at its menu ([`holding_input`]), and never while more than
+/// [`SKIP_QUEUED`] pipelines are being made (a cold start's world entry, where dropped
+/// draws of work the title carries from frame to frame stayed wrong: [`waits_for_all`]).
+/// Ported from wizard369op/wizardslop (LARPSLOP 0.4.1).
+fn skips(p: &Pending) -> bool {
+    let Some(cap) = skip_cap() else { return false };
+    if p.lasting() || holding_input() || waiting() > SKIP_QUEUED {
+        return false;
+    }
+    let from = *p.skip_from.get_or_init(|| {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                being_made = waiting(),
+                key = %p.key,
+                nth,
+                "pipeline: draws with it are dropped while it is made (LARP_PIPELINE_SKIP_MS)"
+            );
+        }
+        Instant::now()
+    });
+    let on = from.elapsed() < cap;
+    if on {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    on
+}
+
+/// Pipelines being made above which no draw is dropped for one ([`skips`]).
+const SKIP_QUEUED: u64 = 32;
+
+/// Draws dropped by [`skips`].
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The hitch line's (`crate::hitch`): pipelines made or loaded so far, those made on title
+/// threads, and draws dropped while their pipeline was made ([`skips`]).
+pub(crate) fn hitch_counts() -> [u64; 3] {
+    [made_so_far(), MADE_HERE.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)]
+}
+
+/// `LARP_PIPELINE_SKIP_MS` ([`skips`]).
+fn skip_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_wait_budget(std::env::var("LARP_PIPELINE_SKIP_MS").ok().as_deref());
+        if let Some(d) = cap {
+            tracing::info!(
+                cap_ms = d.as_millis() as u64,
+                "pipelines: in play, draws are dropped while their graphics pipeline is made (LARP_PIPELINE_SKIP_MS)"
+            );
+        }
+        cap
+    })
 }
 
 /// Milliseconds since the first ask for the time ([`Pending::dropped_at`]).
