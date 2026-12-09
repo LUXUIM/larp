@@ -1019,8 +1019,12 @@ pub(crate) fn fsrrr(list: &HostList, stage: &str, what: String, textures: &[(&st
         return;
     }
     let record_frame = crate::queue::presented() + 1;
-    let first = match FSRRR_FRAME.compare_exchange(0, record_frame, Relaxed, Relaxed) {
-        Ok(_) => record_frame,
+    // The first frame recorded comes `LARP_RECORD_FSRRR_DELAY` frames (default 90, about a second
+    // and a half) after F8, so that the camera can be turning by then.
+    static DELAY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let delay = *DELAY.get_or_init(|| std::env::var("LARP_RECORD_FSRRR_DELAY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90));
+    let first = match FSRRR_FRAME.compare_exchange(0, record_frame + delay, Relaxed, Relaxed) {
+        Ok(_) => record_frame + delay,
         Err(first) => first,
     };
     if record_frame < first || record_frame >= first + FSRRR_FRAMES {
