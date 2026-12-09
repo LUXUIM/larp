@@ -38,6 +38,15 @@ pub(super) struct Place {
     pub(super) pad: bool,
 }
 
+impl Place {
+    pub(super) fn reset_nav(&mut self) {
+        self.tab = 0;
+        self.row.clear();
+        self.ask_reset = false;
+        self.choosing = None;
+    }
+}
+
 /// A row of a tab: an option (an index into the state's) or the menu's style.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
@@ -57,6 +66,8 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
+    /// Restores all config files to first-install defaults without touching cache (two presses).
+    FactoryReset,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
 }
@@ -85,7 +96,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.effects", &["vignette"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart", "*factory_reset"]),
         ],
     ),
     (
@@ -198,6 +209,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*restart" {
                                 return Some(Item::Restart);
                             }
+                            if k == "*factory_reset" {
+                                return Some(Item::FactoryReset);
+                            }
                             if k == "*export" {
                                 return Some(Item::Export);
                             }
@@ -309,7 +323,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::FactoryReset | Item::Export | Item::Import => {}
     }
 }
 
@@ -323,6 +337,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let armed_factory_reset = s.menu.note.as_deref() == Some(t("look.factory_reset.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -398,6 +413,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         s.menu.note = Some(t("look.restart.again").to_owned());
                     } else if !super::extra::restart() {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
+            Some(Item::FactoryReset) => {
+                if act & CONFIRM != 0 {
+                    if !armed_factory_reset {
+                        s.menu.note = Some(t("look.factory_reset.again").to_owned());
+                    } else {
+                        s.menu.note = Some(super::extra::factory_reset_note(super::extra::factory_reset(s)));
                     }
                 }
             }
@@ -628,6 +652,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::FactoryReset => Line::Row {
+                    label: t("look.factory_reset.label").to_owned(),
+                    value: t("look.factory_reset.value").to_owned(),
+                    values: vec![t("look.factory_reset.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
                     let pending = on != crate::vehicle::keyboard_driving();
@@ -754,6 +786,12 @@ fn view(s: &State) -> View {
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::FactoryReset) => (
+            t("look.factory_reset.label").to_owned(),
+            t("look.factory_reset.about").to_owned(),
             Vec::new(),
             Vec::new(),
         ),

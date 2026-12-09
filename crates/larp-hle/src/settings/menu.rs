@@ -223,6 +223,61 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
+/// Clears all keys from the menu's own file (`menu_style.ini`) back to
+/// first-install defaults. The file it could not write, if any.
+pub(super) fn clear_values(s: &mut State) -> Option<String> {
+    s.menu.values = Some(std::collections::BTreeMap::new());
+    let path = super::menu_path(&s.path);
+    if let Err(e) = save(&path, "") {
+        println!("settings       menu: menu file not written ({e})");
+        return Some(path.display().to_string());
+    }
+    None
+}
+
+/// Resets menu cursor, page, scroll, and editing state to initial positions.
+pub(super) fn reset_nav(s: &mut State) {
+    s.menu.page = 0;
+    s.menu.cursor = [0; PAGE_COUNT];
+    s.menu.top = [0; PAGE_COUNT];
+    s.menu.edit = None;
+    s.menu.look.reset_nav();
+}
+
+/// Sets every option across all pages back to `default`, updates any live/reset
+/// state for options not fixed by the environment, and writes `settings.ini`.
+/// The file it could not write, if any.
+pub(super) fn reset_all_opts(s: &mut State) -> Option<String> {
+    for opt in &mut s.opts {
+        opt.wanted = None;
+        s.file.set(opt.def.key, "default", opt.def.page);
+        if opt.env.is_some() {
+            continue;
+        }
+        match opt.when(s.live) {
+            When::Now | When::Reset if !opt.def.target.in_block() => {
+                if opt.running.take().is_some() {
+                    super::ours(opt.def.target, None);
+                }
+            }
+            When::Now | When::Reset => {
+                if opt.running.is_some() {
+                    opt.queued = Some(None);
+                    QUEUED.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            When::Start(_) => {}
+        }
+    }
+    if let Err(e) = save(&s.path, &s.file.text()) {
+        println!("settings       menu: {} not written ({e})", s.path.display());
+        Some(s.path.display().to_string())
+    } else {
+        println!("settings       menu: all options reset to default in {}", s.path.display());
+        None
+    }
+}
+
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
 pub(super) fn classic(s: &State) -> bool {
     value(s, "style").as_deref() != Some("new")
@@ -281,23 +336,24 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page ends with the menu's style (the way to the new look),
+    // export/import, and factory reset.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, FACTORY_RESET_ROW]);
     }
     list
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
-/// The settings export and import, rows of the classic panel after the style.
+/// The settings export, import, and factory reset rows of the classic panel.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+const FACTORY_RESET_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= FACTORY_RESET_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -622,6 +678,8 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    let armed_factory_reset =
+        s.menu.note.as_deref() == Some(larp_core::i18n::text("look.factory_reset.again"));
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
@@ -633,6 +691,14 @@ fn act_on(s: &mut State, act: u32) {
     }
     if o == IMPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if o == FACTORY_RESET_ROW && act & CONFIRM != 0 {
+        if !armed_factory_reset {
+            s.menu.note = Some(larp_core::i18n::text("look.factory_reset.again").to_owned());
+        } else {
+            s.menu.note = Some(super::extra::factory_reset_note(super::extra::factory_reset(s)));
+        }
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
@@ -1334,7 +1400,8 @@ fn show_classic(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
-                _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+                IMPORT_ROW => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+                _ => ("look.factory_reset.label", "look.factory_reset.value", "menu.when.now"),
             };
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
@@ -1393,7 +1460,8 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
-        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, Some(IMPORT_ROW)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.factory_reset.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
