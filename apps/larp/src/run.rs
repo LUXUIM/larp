@@ -999,7 +999,7 @@ pub fn menu_choices(
         }),
     ];
     for (key, var, to) in vars {
-        if std::env::var_os(var).is_some() {
+        if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
         if let Some(to) = value(key).as_deref().and_then(to) {

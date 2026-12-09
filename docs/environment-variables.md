@@ -100,7 +100,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 | `LARP_FIRST_PERSON_FOV` | `title`, `70`–`120` | `title` | Horizontal first-person field of view in 16:9-equivalent degrees (`first_person_fov` in `F10`, steps of 5), scaling ADS zoom ratios proportionally. Game build 1.0.2.1 only. |
 | `LARP_FIRST_PERSON_VEHICLE_FOV` | `default`, `title`, `70`–`120` | `default` (follows `first_person_fov`) | Separate horizontal first-person field of view inside vehicles (`first_person_vehicle_fov` in `F10`). `default` follows `first_person_fov`; `title` keeps the title's vehicle FOV. Game build 1.0.2.1 only. |
-| `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
+| `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set and not blank, it fixes the `F10` menu's start panel row; blank, the row's saved choice is used. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
 ### Audio
