@@ -2277,6 +2277,9 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    // Held with what frame generation's list keeps, until it has run: the
+    // ring does not write a later copy into the texture before (larpcity #4335).
+    let hudless_lease = hudless.as_ref().and_then(crate::hudless::lease);
     // The rectangles the hero composite's scissor left unwritten (a
     // cinematic's bars), for the frames generated from it.
     let (bars, generation_rect) = crate::hudless::take_bars(shown.texture.as_raw() as usize, size);
@@ -2691,7 +2694,7 @@ pub(crate) fn present(
     });
     p.car = car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old, hudless_lease.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2781,7 +2784,7 @@ pub(crate) fn present(
                 Ok(()) => {
                     if let Some(p) = held(&PRESENTING).as_mut() {
                         p.sent = sent;
-                        p.retire(Box::new((pictures, inputs.copies, hudless)));
+                        p.retire(Box::new((pictures, inputs.copies, hudless, hudless_lease)));
                     }
                 }
                 Err(error) => {
