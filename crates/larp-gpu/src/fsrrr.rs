@@ -238,7 +238,7 @@ pub(crate) struct Inputs {
     pub hit: usize,
     /// Each ray's packed word (`t1+4`, R32_UINT): bits 0-23 its octahedral direction, 24 and 25
     /// the full-size pixel of the 2x2 it was traced from (x, y), 26-31 flags; all ones where no
-    /// ray was traced.
+    /// ray goes to the BVH fallback (the screen-space pass resolved it, or none was traced).
     pub rays: usize,
     /// The R32_FLOAT buffer beside it (`t1+7`), for `LARP_FSR_RR_HIT=surface`.
     pub hit_surface: usize,
@@ -536,7 +536,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint2 full_size = uint2(width, height) * 2;
     // The full-size pixel the title traced this ray from (its packed word's bits 24 and 25; the
-    // title's filter places the hit from that pixel too); all ones: no ray traced here.
+    // title's filter places the hit from that pixel too); all ones (the rays the screen-space
+    // pass resolved, most of them): the 2x2's top left.
     uint word = rays[id.xy];
     bool traced = word != 0xffffffffu;
     uint2 sub = traced && (flags & 8u) != 0u ? uint2((word >> 24) & 1u, (word >> 25) & 1u) : uint2(0, 0);
@@ -566,9 +567,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else if (isfinite(h) && h > 0.0) {
             a = (flags & 2u) != 0u ? 65504.0 : min(h * hit_scale, 65504.0);
         }
-    } else if (traced || (flags & 8u) == 0u) {
+    } else {
         // The X channel: the distance along the sampled ray; -1 a miss (the environment filled
-        // in: a hit at infinity).
+        // in: a hit at infinity). Every ray's, the screen-space pass's too: the ray word is all
+        // ones for those (only the rays left to the BVH fallback keep theirs), so it does not
+        // say whether a ray was traced.
         float h = hit[id.xy].x;
         if (isfinite(h) && h > 0.0) {
             a = (flags & 2u) != 0u ? 65504.0 : h;
