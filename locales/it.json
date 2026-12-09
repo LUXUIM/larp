@@ -571,6 +571,8 @@
     "setting.water_tessellation_quality.label": "Tessellazione dell'acqua",
     "setting.weapon_texture_limit.about": "Massima qualità delle texture delle armi.",
     "setting.weapon_texture_limit.label": "Limite texture delle armi",
+        "setting.weather_fix.about": "Sperimentale: corregge il meteo bloccato del gioco: blocchi temporanei del meteo scaduti, blocchi del meteo lasciati dagli script e la stagione del capitolo della storia raggiunto. Il meteo cambia comunque lentamente, secondo il calendario del gioco. Solo versione 1.0.2.1 del gioco.",
+        "setting.weather_fix.label": "Correzione del meteo",
     "setting.weather.about": "Sets the game's weather (a 5 s transition); default gives the game its own weather back. Game build 1.0.2.1 only.",
     "setting.weather.label": "Weather",
     "setting.weather_frozen.about": "Keeps the weather as it is now; off lets it change again.",

@@ -46,6 +46,7 @@ pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod weather;
 pub mod vehicle;
 pub mod world;
 

@@ -90,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.output",
-                &["*console", "+display_mode", "+hdr", "resolution", "frame_rate", "sync_interval"],
+                &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"],
             ),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
@@ -146,7 +146,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.world",
         &[
-            ("look.section.weather", &["weather", "weather_frozen"]),
+            ("look.section.weather", &["weather", "weather_frozen", "weather_fix"]),
             ("look.section.clock", &["clock", "clock_paused", "time_scale"]),
             (
                 "look.section.spawn",

@@ -170,7 +170,6 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
         first: Some("LARP_DISPLAY_MODE"),
     },
-    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "stream_budget",
@@ -847,14 +846,11 @@ mod tests {
     }
 
     #[test]
-    fn hdr_is_a_persistent_start_option() {
-        let hdr = STARTS
-            .iter()
-            .find(|o| o.key == "hdr")
-            .expect("HDR start option");
-        assert_eq!(hdr.store, Store::Menu);
-        assert_eq!(hdr.values, OFF_ON);
-        assert_eq!(hdr.first, Some("LARP_HDR"));
+    fn hdr_is_the_settings_row_not_a_start_option() {
+        // Upstream 1.3.1's `hdr` row (`Target::HdrOutput`, LARP_HDR) replaced the fork's start
+        // option of the same key; two of them would fight over the variable.
+        assert!(STARTS.iter().all(|o| o.key != "hdr"));
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "hdr"));
     }
 
     #[test]

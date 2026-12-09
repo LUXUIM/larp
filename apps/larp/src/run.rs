@@ -265,6 +265,13 @@ pub fn run(
     // The gameplay camera's third-person field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
+    // The stuck weather (the `weather_fix` row, build 1.0.2.1 only), before the title runs; it
+    // gives way to the dynamic fix (`LARP_WEATHER_FIX=1`, below), which hooks the same update.
+    if crate::weather::wanted() {
+        larp_hle::weather::give_way();
+    }
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -893,7 +900,7 @@ pub fn menu_choices(
     };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -905,7 +912,6 @@ pub fn menu_choices(
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),

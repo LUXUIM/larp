@@ -582,6 +582,8 @@
         "setting.water_tessellation_quality.label": "Water tessellation",
         "setting.weapon_texture_limit.about": "Highest texture quality of weapons.",
         "setting.weapon_texture_limit.label": "Weapon texture limit",
+        "setting.weather_fix.about": "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+        "setting.weather_fix.label": "Weather fix",
         "setting.weather.about": "Sets the game's weather (a 5 s transition); default gives the game its own weather back. Game build 1.0.2.1 only.",
         "setting.weather.label": "Weather",
         "setting.weather_frozen.about": "Keeps the weather as it is now; off lets it change again.",

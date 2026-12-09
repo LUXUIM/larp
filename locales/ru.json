@@ -584,6 +584,8 @@
     "setting.water_tessellation_quality.label": "Тесселяция воды",
     "setting.weapon_texture_limit.about": "Максимальное качество текстур оружия.",
     "setting.weapon_texture_limit.label": "Текстуры оружия",
+    "setting.weather_fix.about": "Экспериментально: исправляет застрявшую погоду в игре: истёкшие удержания погоды, блокировки погоды, оставленные скриптами, и время года достигнутой главы сюжета. Погода по-прежнему меняется медленно, по расписанию самой игры. Только версия игры 1.0.2.1.",
+    "setting.weather_fix.label": "Исправление погоды",
     "setting.weather.about": "Sets the game's weather (a 5 s transition); default gives the game its own weather back. Game build 1.0.2.1 only.",
     "setting.weather.label": "Weather",
     "setting.weather_frozen.about": "Keeps the weather as it is now; off lets it change again.",

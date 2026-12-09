@@ -1142,10 +1142,16 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
+/// `LARP_WEATHER_FIX=1`: this fix is asked for (and the `weather_fix` row's
+/// fix, `larp_hle::weather`, gives way to it).
+pub fn wanted() -> bool {
+    std::env::var("LARP_WEATHER_FIX").is_ok_and(|s| s.trim() == "1")
+}
+
 /// Installs the weather fix for the exact build in the hook table. Runs
 /// before the title starts.
 pub fn install(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
-    if !std::env::var("LARP_WEATHER_FIX").is_ok_and(|s| s.trim() == "1") {
+    if !wanted() {
         return Ok(());
     }
     let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {

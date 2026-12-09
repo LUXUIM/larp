@@ -581,6 +581,8 @@
         "setting.water_tessellation_quality.label": "Tesselação da água",
         "setting.weapon_texture_limit.about": "Qualidade máxima de textura de armas.",
         "setting.weapon_texture_limit.label": "Limite de textura de armas",
+        "setting.weather_fix.about": "Experimental: corrige o clima travado do jogo: retenções de clima expiradas, bloqueios de clima deixados por scripts e a estação do capítulo da história alcançado. O clima continua mudando devagar, conforme o cronograma do próprio jogo. Somente versão 1.0.2.1 do jogo.",
+        "setting.weather_fix.label": "Correção do clima",
         "setting.weather.about": "Muda o clima do jogo (transição de 5 s); padrão devolve o clima do próprio jogo. Somente na build 1.0.2.1.",
         "setting.weather.label": "Clima",
         "setting.weather_frozen.about": "Mantém o clima como está agora; desligado, ele volta a mudar.",

@@ -585,6 +585,8 @@
         "setting.water_tessellation_quality.label": "Wasser-Tessellation",
         "setting.weapon_texture_limit.about": "Höchste Texturqualität von Waffen.",
         "setting.weapon_texture_limit.label": "Waffen-Texturen",
+        "setting.weather_fix.about": "Experimentell: behebt das festhängende Wetter des Spiels: abgelaufene Wetter-Haltezeiten, von Skripten zurückgelassene Wettersperren und die Jahreszeit des erreichten Story-Kapitels. Das Wetter wechselt weiterhin langsam, nach dem Zeitplan des Spiels. Nur Spielversion 1.0.2.1.",
+        "setting.weather_fix.label": "Wetter-Korrektur",
         "setting.weather.about": "Setzt das Wetter des Spiels (5 s Übergang); Standard gibt dem Spiel sein eigenes Wetter zurück. Nur für diese Sitzung, nicht gespeichert. Nur Spiel-Build 1.0.2.1.",
         "setting.weather.label": "Wetter",
         "setting.weather_frozen.about": "Keeps the weather as it is now; off lets it change again.",

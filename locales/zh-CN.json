@@ -585,6 +585,8 @@
         "setting.water_tessellation_quality.label": "水面曲面细分",
         "setting.weapon_texture_limit.about": "武器最高纹理品质。",
         "setting.weapon_texture_limit.label": "武器纹理上限",
+        "setting.weather_fix.about": "实验性：修复游戏中卡住的天气：已过期的天气保持、脚本遗留的天气锁定，以及已到达剧情章节对应的季节。天气仍会按游戏自身的日程缓慢变化。仅限游戏版本 1.0.2.1。",
+        "setting.weather_fix.label": "天气修复",
         "setting.weather.about": "Sets the game's weather (a 5 s transition); default gives the game its own weather back. For this session only: not saved. Game build 1.0.2.1 only.",
         "setting.weather.label": "Weather",
         "setting.weather_frozen.about": "Keeps the weather as it is now; off lets it change again.",
