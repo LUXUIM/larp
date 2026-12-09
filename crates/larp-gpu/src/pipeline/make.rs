@@ -401,6 +401,9 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            // The title's shadows: a far cascade is drawn once and kept, so a skipped caster
+            // stays missing and the shadow flickers (frontier exp10, `LARP_SHADOW_WAIT`).
+            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -3650,6 +3653,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cull: false,
+            shadow: false,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3681,6 +3685,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cull: false,
+            shadow: false,
         })
     }
 

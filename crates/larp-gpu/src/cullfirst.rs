@@ -62,6 +62,28 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
+/// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it is made
+/// ([`shadow_wait`]).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+/// `LARP_SHADOW_WAIT` (on; `=0` off): a draw of the title's shadows whose pipeline is still being made
+/// waits for it instead of being skipped (`LARP_COMPILE_ASYNC`). The far shadow cascades are drawn once
+/// and kept: a caster skipped there stayed missing until the cascade was drawn again, so the shadows
+/// came and went from frame to frame (an RX 7900 XT, whose driver made 6,000 mesh pipelines in play at
+/// 133 ms each; 209 draws dropped, among them `MS_VS_CascadeShadows_draw`).
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // On unless `0` or `off` (frontier's `switch_on`; this fork has no such helper).
+        let on = !std::env::var("LARP_SHADOW_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        tracing::info!(on, "pipelines: shadow draws wait for their pipeline, never skipped while it is made (LARP_SHADOW_WAIT)");
+        on
+    })
+}
+
 /// `LARP_CULL_FIRST` (on; `=0` off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// Draws the title's shadows, by its program's name (`crate::cullfirst::shadow_container`).
+    pub(crate) shadow: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +117,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                shadow: crate::cullfirst::shadow_container(bytes),
             })
         })
         .clone()
@@ -384,6 +387,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         cull: first.cull,
+        shadow: first.shadow,
     }))
 }
 
