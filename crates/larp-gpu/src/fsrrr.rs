@@ -7,7 +7,7 @@
 //! `RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar` trace one ray per reflection pixel; a
 //! shading pass writes the noisy, demodulated reflection radiance (R11G11B10, half size); the two
 //! spatial filters `SpatialFilter_Std` (63381c3250b287fa) and `SpatialFilter` (ff6fdf23ce0b9048)
-//! read it with the ray hit distances (R32_FLOAT) and the G-buffer and write the filtered,
+//! read it with the ray hit distances (R16G16_FLOAT) and the G-buffer and write the filtered,
 //! full-size result (R11G11B10) that `TemporalResolve2_Opaque_FrameStatistics` then accumulates.
 //!
 //! After the title's `SpatialFilter` is recorded, this records, on the same host list:
@@ -16,7 +16,8 @@
 //!    with the linear depth's change; octahedral normals with roughness, from the G-buffer's
 //!    24-bit octahedral normals and gloss; the square root of the specular albedo, from F0);
 //! 2. the denoiser's dispatch (indirect specular);
-//! 3. a composite at full size into the texture the spatial filters wrote: the denoised radiance
+//! 3. a composite at full size into the texture the spatial filters wrote: the denoised radiance,
+//!    upsampled using depth, normals and roughness to keep different surfaces apart,
 //!    where the surface is smooth, the title's where it is rough (the title traces no reflection
 //!    there and fills in from elsewhere), blended between by roughness as the title's own cutoff
 //!    (`LARP_FSR_RR_ROUGH`, default `0.5,0.75`).
@@ -25,7 +26,7 @@
 //! picture); `LARP_FSR_RR_VIEW=noisy|weight` shows the guide's input or the blend weight instead.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -196,7 +197,7 @@ pub(crate) fn note_depth(resource: usize) {
 pub(crate) struct Inputs {
     /// Noisy reflection radiance, half size (`t1+8`).
     pub noisy: usize,
-    /// Ray hit distances, half size (`t1+7`).
+    /// Hit distances from SSR and the ray-traced fallback, half size (`t1+2`, X channel).
     pub hit: usize,
     /// The filters' full-size result (`t1+9`).
     pub output: usize,
@@ -207,16 +208,62 @@ pub(crate) struct Inputs {
     pub motion: usize,
 }
 
-/// The title's motion vector scale and render size, as its upscaler dispatch last gave them
-/// (`crate::fsr`), as f32 bits: scale x, scale y, width, height.
-static VECTORS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+#[derive(Clone, Copy)]
+struct MotionGuide {
+    scale: [f32; 2],
+    render: [u32; 2],
+    presented: u64,
+}
+
+impl MotionGuide {
+    fn to_uv(self, render: [u32; 2], presented: u64) -> Option<[f32; 2]> {
+        if self.render != render
+            || presented.checked_sub(self.presented)? > 1
+            || render.contains(&0)
+            || !self.scale.iter().all(|v| v.is_finite() && *v != 0.0)
+        {
+            return None;
+        }
+        Some(std::array::from_fn(|i| self.scale[i] / render[i] as f32))
+    }
+}
+
+/// Reflections precede upscaling, so they normally use the previous frame's scale.
+static VECTORS: Mutex<Option<MotionGuide>> = Mutex::new(None);
 
 /// The title's upscaler dispatch gave this motion vector scale for this render size.
 pub(crate) fn note_vectors(scale: [f32; 2], render: [u32; 2]) {
-    VECTORS[0].store(scale[0].to_bits(), Relaxed);
-    VECTORS[1].store(scale[1].to_bits(), Relaxed);
-    VECTORS[2].store(render[0], Relaxed);
-    VECTORS[3].store(render[1], Relaxed);
+    if on() {
+        *VECTORS.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(MotionGuide { scale, render, presented: crate::queue::presented() });
+    }
+}
+
+/// The frame's jitter in render pixels, as the title last asked FSR for it (f32 bits), and the
+/// frame it asked in.
+static JITTER: Mutex<Option<([f32; 2], u64)>> = Mutex::new(None);
+
+/// The title's FSR context answered this frame's jitter offset (render pixels).
+pub(crate) fn note_jitter(jitter: [f32; 2]) {
+    if on() && jitter.iter().all(|v| v.is_finite()) {
+        *JITTER.lock().unwrap_or_else(|e| e.into_inner()) = Some((jitter, crate::queue::presented()));
+    }
+}
+
+/// The jitter for the reflections (half the render's size): the frame's, if the title asked
+/// in this frame or the one before it; else none.
+fn jitter_now(presented: u64) -> [f32; 2] {
+    match *JITTER.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some((j, at)) if presented.saturating_sub(at) <= 1 => [j[0] * 0.5, j[1] * 0.5],
+        _ => [0.0, 0.0],
+    }
+}
+
+pub(crate) fn reset_vectors() {
+    *VECTORS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Some(ctx) = CONTEXT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        ctx.last_presented = None;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -349,6 +396,19 @@ fn camera() -> Option<Camera> {
 // ---------------------------------------------------------------------------------------------
 // Our passes
 
+const DECODE_NORMAL: &str = r#"
+float3 oct24(float3 gba) {
+    uint3 b = (uint3)round(saturate(gba) * 255.0);
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= n.x >= 0.0 ? t : -t;
+    n.y -= n.y >= 0.0 ? t : -t;
+    return normalize(n);
+}
+"#;
+
 const GUIDE: &str = r#"
 #define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
@@ -362,11 +422,10 @@ cbuffer Constants : register(b0) {
     float3 back;
     uint flags;
     float rough_cut;
-    float miss_distance;
-    float2 pad;
+    float3 pad;
 };
 Texture2D<float3> noisy : register(t0);
-Texture2D<float> hit : register(t1);
+Texture2D<float2> hit : register(t1);
 Texture2D<float> depth_now : register(t2);
 Texture2D<float> depth_was : register(t3);
 Texture2D<float2> motion : register(t4);
@@ -377,17 +436,6 @@ RWTexture2D<float> o_depth : register(u1);
 RWTexture2D<float4> o_motion : register(u2);
 RWTexture2D<float4> o_normals : register(u3);
 RWTexture2D<float4> o_specular : register(u4);
-
-float3 oct24(float3 gba) {
-    uint3 b = (uint3)round(saturate(gba) * 255.0);
-    uint p = b.x | (b.y << 8) | (b.z << 16);
-    float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
-    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
-    float t = saturate(-n.z);
-    n.x -= n.x >= 0.0 ? t : -t;
-    n.y -= n.y >= 0.0 ? t : -t;
-    return n;
-}
 
 float2 octahedron(float3 n) {
     n.xy /= abs(n.x) + abs(n.y) + abs(n.z);
@@ -422,9 +470,17 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     float3 c = noisy[id.xy];
     c = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-    float h = hit[id.xy];
-    h = (isfinite(h) && h > 0.0) ? h : miss_distance;
-    o_signal[id.xy] = float4(c, h);
+    // The title's hit distance: above 0 a hit; -1 a miss, the shading pass having filled in the
+    // environment (a hit at infinity, as the denoiser marks a fully exposed sample: FP16 max);
+    // 0 no ray traced there (budgeted out): negative, the denoiser's "no sample here".
+    float h = hit[id.xy].x;
+    float a = -1.0;
+    if (isfinite(h) && h > 0.0) {
+        a = h;
+    } else if (isfinite(h) && h < 0.0 && any(c > 0.0)) {
+        a = 65504.0;
+    }
+    o_signal[id.xy] = float4(c, a);
 
     float z = depth_now[full];
     o_depth[id.xy] = z;
@@ -441,8 +497,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     float4 nt = g_normals[full];
     float3 n = oct24(nt.gba);
-    float ls = dot(n, n);
-    n = ls > 1e-12 ? n * rsqrt(ls) : float3(0.0, 0.0, 1.0);
     float rough = saturate(1.0 - nt.r);
     // Rough pixels (no reflection ray, the title fills them in) a material of their own, so that
     // nothing of them mixes into the traced ones.
@@ -461,7 +515,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 const COMPOSE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=1), UAV(u0, numDescriptors=3))"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=3))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -472,21 +526,10 @@ cbuffer Constants : register(b0) {
     float2 pad;
 };
 Texture2D<float4> g_normals : register(t0);
+Texture2D<float> g_depth : register(t1);
 RWTexture2D<float4> denoised : register(u0);
 RWTexture2D<float4> signal : register(u1);
 RWTexture2D<float3> output : register(u2);
-
-float4 bilinear(RWTexture2D<float4> t, float2 at, uint2 size) {
-    float2 p = at - 0.5;
-    int2 i = (int2)floor(p);
-    float2 f = p - (float2)i;
-    int2 hi = (int2)size - 1;
-    float4 a = t[clamp(i, 0, hi)];
-    float4 b = t[clamp(i + int2(1, 0), 0, hi)];
-    float4 c = t[clamp(i + int2(0, 1), 0, hi)];
-    float4 d = t[clamp(i + int2(1, 1), 0, hi)];
-    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
-}
 
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -494,10 +537,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height || id.x < split_x) {
         return;
     }
-    float rough = saturate(1.0 - g_normals[id.xy].r);
+    float4 surface = g_normals[id.xy];
+    float rough = saturate(1.0 - surface.r);
     float w = 1.0 - smoothstep(rough_from, rough_to, rough);
-    uint2 half_size = uint2(width, height) / 2;
-    float2 at = (float2(id.xy) + 0.5) * 0.5;
     if (mode == 2u) {
         output[id.xy] = float3(w, w, w);
         return;
@@ -505,10 +547,45 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (w <= 0.0) {
         return;
     }
-    float3 r = mode == 1u ? bilinear(signal, at, half_size).rgb : bilinear(denoised, at, half_size).rgb;
-    r = all(isfinite(r)) ? max(r, 0.0) : float3(0.0, 0.0, 0.0);
+    // The guide was taken at even full-resolution texels. Align the reconstruction to those
+    // samples and reject neighbors across depth, normal or roughness discontinuities.
+    int2 base = int2(id.xy / 2);
+    int2 hi = int2(width, height) / 2 - 1;
+    float2 fraction = float2(id.xy & 1u) * 0.5;
+    float depth = g_depth[id.xy];
+    float3 normal = oct24(surface.gba);
+    float depth_tolerance = max(0.02, abs(depth) * 0.02);
+    float3 radiance = 0.0;
+    float weight = 0.0;
+    float surface_weight = 0.0;
+    [unroll]
+    for (uint tap = 0; tap < 4; ++tap) {
+        int2 offset = int2(tap & 1u, tap >> 1u);
+        float2 spatial = lerp(1.0 - fraction, fraction, float2(offset));
+        float k = spatial.x * spatial.y;
+        if (k > 0.0) {
+            int2 sample_at = min(base + offset, hi);
+            int2 guide_at = sample_at * 2;
+            float4 sample_surface = g_normals[guide_at];
+            float similarity = dot(normal, oct24(sample_surface.gba));
+            k *= smoothstep(0.90, 0.99, similarity);
+            k *= saturate(1.0 - abs(surface.r - sample_surface.r) / 0.15);
+            float dz = abs(depth - g_depth[guide_at]);
+            k *= isfinite(dz) ? saturate(1.0 - dz / depth_tolerance) : 0.0;
+            surface_weight += k;
+            bool usable = mode == 1u || signal[sample_at].a > 0.0;
+            float3 r = mode == 1u ? signal[sample_at].rgb : denoised[sample_at].rgb;
+            if (usable && k > 0.0 && all(isfinite(r))) {
+                radiance += k * max(r, 0.0);
+                weight += k;
+            }
+        }
+    }
+    if (weight <= 0.001) {
+        return;
+    }
     float3 title = output[id.xy];
-    output[id.xy] = lerp(title, r, w);
+    output[id.xy] = lerp(title, radiance / weight, w * saturate(weight / max(surface_weight, weight)));
 }
 "#;
 
@@ -523,8 +600,7 @@ unsafe impl Send for Made {}
 unsafe impl Sync for Made {}
 
 fn make(device: &ID3D12Device, source: &str) -> Result<Made, String> {
-    let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-        .map_err(|e| format!("HLSL compile: {e}"))?;
+    let code = compile_pass(source).map_err(|e| format!("HLSL compile: {e}"))?;
     // SAFETY: a compiled blob holding its root signature.
     unsafe {
         let root: ID3D12RootSignature =
@@ -538,6 +614,10 @@ fn make(device: &ID3D12Device, source: &str) -> Result<Made, String> {
             .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
         Ok(Made { root, pso })
     }
+}
+
+fn compile_pass(source: &str) -> windows::core::Result<Vec<u8>> {
+    crate::host::compile(&[DECODE_NORMAL, source].concat(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
 }
 
 fn passes(device: &ID3D12Device) -> Result<&'static (Made, Made), String> {
@@ -667,6 +747,40 @@ fn uav_barrier(list: &HostList) {
     unsafe { list.list.ResourceBarrier(&[barrier]) };
 }
 
+/// Descriptor heaps of ours, used in turn (one per denoised frame).
+const HEAPS: usize = 16;
+const HEAP_SLOTS: u32 = 17;
+
+struct Heaps {
+    heaps: Vec<ID3D12DescriptorHeap>,
+    next: usize,
+}
+
+// SAFETY: as `Made`.
+unsafe impl Send for Heaps {}
+
+static RING: Mutex<Heaps> = Mutex::new(Heaps { heaps: Vec::new(), next: 0 });
+
+fn next_heap(device: &ID3D12Device) -> windows::core::Result<ID3D12DescriptorHeap> {
+    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.heaps.len() < HEAPS {
+        // SAFETY: a private shader-visible heap of ours.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: HEAP_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            })
+        }?;
+        ring.heaps.push(heap.clone());
+        return Ok(heap);
+    }
+    let at = ring.next;
+    ring.next = (at + 1) % HEAPS;
+    Ok(ring.heaps[at].clone())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The denoiser's context
 
@@ -675,6 +789,7 @@ struct Context {
     size: [u32; 2],
     frame: u32,
     camera_at: Option<[f32; 3]>,
+    last_presented: Option<u64>,
 }
 
 // SAFETY: the runtime's context, used under its lock.
@@ -734,8 +849,12 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     };
     let depth_was = (depths[1] != 0).then(|| look(depths[1], false)).flatten();
     // SAFETY: live resources.
-    let (nd, od) = unsafe { (noisy.GetDesc(), output.GetDesc()) };
+    let (nd, hd, od) = unsafe { (noisy.GetDesc(), hit.GetDesc(), output.GetDesc()) };
     let size = [nd.Width as u32, nd.Height];
+    if readable(hd.Format) != DXGI_FORMAT_R16G16_FLOAT || hd.Width != nd.Width || hd.Height != nd.Height {
+        skip("the reflection hit texture is not R16G16_FLOAT at the signal size");
+        return false;
+    }
     if nd.Format != DXGI_FORMAT_R11G11B10_FLOAT
         || od.Format != DXGI_FORMAT_R11G11B10_FLOAT
         || od.Width != u64::from(size[0]) * 2
@@ -747,13 +866,12 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         ));
         return false;
     }
-    let scale = [f32::from_bits(VECTORS[0].load(Relaxed)), f32::from_bits(VECTORS[1].load(Relaxed))];
-    let render = [VECTORS[2].load(Relaxed), VECTORS[3].load(Relaxed)];
-    if render[0] == 0 || render[1] == 0 {
-        skip("the title's upscaler has not given its motion vector scale yet");
+    let presented = crate::queue::presented();
+    let vectors = *VECTORS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(motion_to_uv) = vectors.and_then(|v| v.to_uv([size[0] * 2, size[1] * 2], presented)) else {
+        skip("no recent upscaler motion vector scale for this reflection render size");
         return false;
-    }
-    let motion_to_uv = [scale[0] / render[0] as f32, scale[1] / render[1] as f32];
+    };
     let Some(cam) = camera() else {
         skip("no camera of the title's yet");
         return false;
@@ -786,7 +904,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     }
     if context.is_none() {
         match create(size) {
-            Ok(handle) => *context = Some(Context { handle, size, frame: 0, camera_at: None }),
+            Ok(handle) => *context = Some(Context { handle, size, frame: 0, camera_at: None, last_presented: None }),
             Err(why) => {
                 give_up(&why);
                 return false;
@@ -800,16 +918,10 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     // The title's filter wrote what we read and overwrite.
     uav_barrier(list);
 
-    // Our heap: the guide's 7 views and 5 targets, the composite's view and 3 targets.
-    // SAFETY: a private shader-visible heap of ours.
-    let heap: ID3D12DescriptorHeap = match unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 16,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            ..Default::default()
-        })
-    } {
+    // Our heap: the guide's 7 views and 5 targets, the composite's 2 views and 3 targets. One of
+    // a ring, reused after HEAPS frames (the card has long finished a list that old by then; the
+    // list also keeps it alive until its reset).
+    let heap = match next_heap(device) {
         Ok(h) => h,
         Err(e) => {
             skip(&format!("a descriptor heap: {e}"));
@@ -834,8 +946,9 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         uav(device, r, at(7 + i));
     }
     srv(device, normals, at(12));
+    srv(device, depth, at(13));
     for (i, r) in [denoised, signal, output].into_iter().enumerate() {
-        uav(device, r, at(13 + i));
+        uav(device, r, at(14 + i));
     }
     list.keep(&heap);
     for r in &ours {
@@ -862,7 +975,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         bits(cam.back[2]),
         u32::from(depth_was.is_some()),
         bits(cut[1]),
-        bits(1000.0),
+        0,
         0,
         0,
     ];
@@ -878,7 +991,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     uav_barrier(list);
 
     // The denoiser.
-    let reset = ctx.frame == 0 || ctx.camera_at.is_some_and(|was| {
+    let reset = ctx.last_presented.is_none_or(|last| presented.saturating_sub(last) > 1) || ctx.camera_at.is_some_and(|was| {
         let d = [cam.at[0] - was[0], cam.at[1] - was[1], cam.at[2] - was[2]];
         d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 25.0
     });
@@ -899,8 +1012,8 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         specular: ffx::resource(spc, state),
         diffuse: Resource::NONE,
         motion_scale: [1.0, 1.0, 1.0],
-        jitter: [0.0, 0.0],
-        camera_delta: delta,
+        jitter: jitter_now(presented),
+        camera_delta: if reset { [0.0; 3] } else { delta },
         view: cam.view,
         projection: cam.projection,
         depth_bounds: [0.01, 20000.0],
@@ -913,6 +1026,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     let result = unsafe { (api.dispatch)(&mut handle, &desc.header) };
     ctx.frame = ctx.frame.wrapping_add(1);
     ctx.camera_at = Some(cam.at);
+    ctx.last_presented = Some(presented);
     drop(context);
     if result != ffx::OK {
         give_up(&format!("the denoiser's dispatch returned FidelityFX {result}"));
@@ -933,6 +1047,8 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         list.list.Dispatch((size[0] * 2).div_ceil(8), (size[1] * 2).div_ceil(8), 1);
     }
     uav_barrier(list);
+    #[cfg(feature = "diagnostics")]
+    crate::passrec::fsrrr(list, signal, denoised, output, normals, specular);
     let n = DENOISED.fetch_add(1, Relaxed) + 1;
     if n == 1 {
         tracing::info!(?size, ?motion_to_uv, linear_depth_before = depth_was.is_some(), "FSR Ray Regeneration: first frame denoised");
@@ -947,7 +1063,7 @@ mod tests {
     #[test]
     fn the_guide_and_composite_compile() {
         for (name, source) in [("guide", GUIDE), ("composite", COMPOSE)] {
-            let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"));
+            let code = compile_pass(source);
             assert!(code.as_ref().is_ok_and(|c| !c.is_empty()), "{name}: {code:?}");
         }
     }
@@ -955,5 +1071,15 @@ mod tests {
     #[test]
     fn rough_cutoffs_default_to_the_titles() {
         assert_eq!(rough_cutoffs(), [0.5, 0.75]);
+    }
+
+    #[test]
+    fn motion_scale_requires_a_recent_frame_at_the_same_resolution() {
+        let guide = MotionGuide { scale: [1.0, -1.0], render: [1920, 1088], presented: 10 };
+        assert_eq!(guide.to_uv([1920, 1088], 11), Some([1.0 / 1920.0, -1.0 / 1088.0]));
+        assert_eq!(guide.to_uv([1706, 960], 11), None);
+        assert_eq!(guide.to_uv([1920, 1088], 12), None);
+        assert_eq!(guide.to_uv([1920, 1088], 9), None);
+        assert_eq!(MotionGuide { scale: [f32::NAN, 1.0], ..guide }.to_uv([1920, 1088], 10), None);
     }
 }

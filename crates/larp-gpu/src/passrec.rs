@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use crate::descriptor::View;
 use crate::host::HostList;
@@ -79,6 +80,7 @@ const CROP_MIN: u32 = 64;
 
 struct Config {
     watch: Vec<Watch>,
+    fsrrr: bool,
     /// Executions of a watched program recorded in full per frame.
     first: u32,
     /// Texture copies and constant ranges a frame.
@@ -108,7 +110,12 @@ fn config() -> Option<&'static Config> {
 fn read_config() -> Option<Config> {
     let list = std::env::var("LARP_RECORD").ok()?;
     let mut watch = Vec::new();
+    let mut fsrrr = false;
     for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry == "fsrrr" {
+            fsrrr = true;
+            continue;
+        }
         let (hash, mode) = entry.split_once(':').unwrap_or((entry, ""));
         let hash = hash.trim().trim_start_matches("0x").to_ascii_lowercase();
         let mode = mode.trim();
@@ -118,7 +125,7 @@ fn read_config() -> Option<Config> {
         }
         watch.push(Watch { prefix: hash, textures: mode != "c" });
     }
-    if watch.is_empty() {
+    if watch.is_empty() && !fsrrr {
         tracing::warn!("LARP_RECORD: names no program, the pass recorder is off");
         return None;
     }
@@ -138,8 +145,9 @@ fn read_config() -> Option<Config> {
     let mb = |name: &str, default: u64| var(name, default).max(1) << 20;
     let c = Config {
         watch,
+        fsrrr,
         first: var("LARP_RECORD_FIRST", 4u32).max(1),
-        copies: var("LARP_RECORD_COPIES", 64u32),
+        copies: var("LARP_RECORD_COPIES", 64u32).max(if fsrrr { 5 } else { 0 }),
         consts: var("LARP_RECORD_CONSTANTS", 512u32),
         ring: mb("LARP_RECORD_RING_MB", 2048),
         flash: std::env::var_os("LARP_RECORD_FLASH").is_some_and(|v| v == "1"),
@@ -150,8 +158,11 @@ fn read_config() -> Option<Config> {
         backlog: mb("LARP_RECORD_BACKLOG_MB", 1536),
         session_cap: var("LARP_RECORD_TOGGLE_GB", 40u64).max(1) << 30,
     };
-    let watched: Vec<String> =
+    let mut watched: Vec<String> =
         c.watch.iter().map(|w| format!("{}{}", w.prefix, if w.textures { "" } else { ":c" })).collect();
+    if c.fsrrr {
+        watched.push("fsrrr (one frame per capture)".to_owned());
+    }
     tracing::debug!(
         "pass recorder (LARP_RECORD): watching {}; the first {} executions of each a frame in full; {} frames kept, \
          ring {} MiB, at most {} texture copies and {} constant ranges ({} bytes each) a frame; flash detector {}; \
@@ -810,9 +821,29 @@ fn texture(
     exec: u64,
     record_frame: u64,
 ) -> TexCopy {
-    let host = Arc::as_ptr(tex) as usize;
+    copy_texture(
+        list, c, &tex.texture, Arc::as_ptr(tex) as usize, list.last_use(tex), tex.title_written(), false,
+        role, place, resource, exec, record_frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_texture(
+    list: &HostList,
+    c: &Config,
+    texture: &ID3D12Resource,
+    host: usize,
+    state: Option<u32>,
+    title_written: bool,
+    legacy_uav: bool,
+    role: &'static str,
+    place: String,
+    resource: usize,
+    exec: u64,
+    record_frame: u64,
+) -> TexCopy {
     // SAFETY: a live texture.
-    let d = unsafe { tex.texture.GetDesc() };
+    let d = unsafe { texture.GetDesc() };
     let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let depth = if three { u32::from(d.DepthOrArraySize) } else { 1 };
     let mut copy = TexCopy {
@@ -837,14 +868,14 @@ fn texture(
     if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return refuse(copy, "multisampled or a buffer", at::KIND);
     }
-    let Some(state) = list.last_use(tex) else {
+    let Some(state) = state else {
         return refuse(copy, "the list has no use of it", at::STATE);
     };
     copy.state = state;
     let toggle = TOGGLE.load(Relaxed);
     // Copied once a frame as an input, once a session as an asset texture
     // (one the host neither renders to nor writes) in the toggle.
-    let asset = toggle && tex.title_written();
+    let asset = toggle && title_written;
     {
         let earlier = with_alloc(|a| {
             frame_turn(a, record_frame);
@@ -940,12 +971,15 @@ fn texture(
     let l = &list.list;
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
-    let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+    let moved = if legacy_uav { None } else { crate::barriers::read_first(texture, state, depth_stencil) };
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {
         if let Some([read, _]) = &moved {
             crate::barriers::record_textures(l, std::slice::from_ref(read));
+        }
+        if legacy_uav {
+            l.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&into),
@@ -953,12 +987,15 @@ fn texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&tex.texture),
+            pResource: std::mem::transmute_copy(texture),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
         l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
+        if legacy_uav {
+            l.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
         if let Some([_, back]) = &moved {
             crate::barriers::record_textures(l, std::slice::from_ref(back));
         }
@@ -967,6 +1004,53 @@ fn texture(
     add(at::COPY_BYTES, len);
     copy.outcome = Outcome::Copied(dest);
     copy
+}
+
+/// Record the reflection stages and material inputs from a single dispatch after F8 arms the recorder.
+pub(crate) fn fsrrr(
+    list: &HostList,
+    signal: &ID3D12Resource,
+    denoised: &ID3D12Resource,
+    output: &ID3D12Resource,
+    normals: &ID3D12Resource,
+    specular: &ID3D12Resource,
+) {
+    let Some(c) = config().filter(|c| c.fsrrr) else { return };
+    if !TOGGLE.load(Relaxed) {
+        return;
+    }
+    let record_frame = crate::queue::presented() + 1;
+    if FSRRR_FRAME.compare_exchange(0, record_frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let id = NEXT.fetch_add(1, Relaxed);
+    let list_id = list.id();
+    let copies = [
+        ("rr-raw", signal, 0x8, true),
+        ("rr-denoised", denoised, 0x8, true),
+        ("rr-composite", output, 0x8, false),
+        ("rr-gloss-normals", normals, 0x40, false),
+        ("rr-specular-f0", specular, 0x40, false),
+    ].into_iter().map(|(place, texture, state, legacy_uav)| {
+        copy_texture(list, c, texture, texture.as_raw() as usize, Some(state), false, legacy_uav, "out", place.to_owned(), 0, id, record_frame)
+    }).collect();
+    let mut pending = lock(&PENDING);
+    let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    execs.push(Exec {
+        id,
+        program: "compute:fsrrr".to_owned(),
+        what: "reflection stages after composite".to_owned(),
+        list: list_id,
+        pos: execs.len() as u32,
+        record_frame,
+        toggle: true,
+        submission: 0,
+        in_submission: 0,
+        frame: 0,
+        full: true,
+        copies,
+        consts: Vec::new(),
+    });
 }
 
 /// A table's constant view of `size` bytes at `address`: the title's bytes
@@ -1135,6 +1219,8 @@ pub(crate) fn present_begins() {
 static TOGGLE_ASKED: AtomicBool = AtomicBool::new(false);
 /// Continuous recording is on.
 static TOGGLE: AtomicBool = AtomicBool::new(false);
+/// Recording frame of the reflection snapshot (zero until captured).
+static FSRRR_FRAME: AtomicU64 = AtomicU64::new(0);
 
 /// The recorder's key was pressed (`larp_hle`'s input, F8): start or
 /// stop continuous recording.
@@ -1196,6 +1282,11 @@ pub(crate) fn presented(frame: u64) {
         let written = SESSION_WRITTEN.load(Relaxed);
         if written > c.session_cap {
             toggle_off(frame, "the session's bytes on disk reached LARP_RECORD_TOGGLE_GB");
+        } else if c.fsrrr && c.watch.is_empty() {
+            let captured = FSRRR_FRAME.load(Relaxed);
+            if captured != 0 && frame >= captured + RING_FRAMES as u64 {
+                toggle_off(frame, "the reflection snapshot was recorded");
+            }
         }
     }
 }
@@ -1736,6 +1827,7 @@ fn toggle_on(c: &Config, frame: u64) {
         return;
     }
     SESSION_WRITTEN.store(0, Relaxed);
+    FSRRR_FRAME.store(0, Relaxed);
     let header = index_text(&[], "continuous recording", &format!("from frame {first}"), None, &[]);
     send(Job::Write(folder.join("index.txt"), None, header.into_bytes()));
     *lock(&SESSION) = Some(Session { folder: folder.clone(), first });

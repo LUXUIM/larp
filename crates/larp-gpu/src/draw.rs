@@ -7413,7 +7413,7 @@ impl State {
             let t = |slot: u8, entry: u32| self.table_texture(true, slot, entry).unwrap_or(0);
             let inputs = crate::fsrrr::Inputs {
                 noisy: t(1, 8),
-                hit: t(1, 7),
+                hit: t(1, 2),
                 output: t(1, 9),
                 normals: t(0, 115),
                 specular: t(0, 83),

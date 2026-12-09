@@ -426,7 +426,16 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    let result = unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) };
+    // `ffxQueryDescUpscaleGetJitterOffset`: header, then the title's two output pointers. The
+    // title asks at the start of its frame, before its reflections: the frame's jitter for the
+    // reflection denoiser (`crate::fsrrr`).
+    if kind == ffx::QUERY_UPSCALE_JITTER_OFFSET && result == ffx::OK && copy[2] != 0 && copy[3] != 0 {
+        // SAFETY: the title's two floats, just written by the runtime.
+        let jitter = unsafe { [(copy[2] as *const f32).read_unaligned(), (copy[3] as *const f32).read_unaligned()] };
+        crate::fsrrr::note_jitter(jitter);
+    }
+    Some(result)
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -476,7 +485,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
-    crate::fsrrr::note_vectors(title.vectors_scale, title.render);
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
@@ -505,6 +513,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        if runtime.library == ffx::Library::Amd {
+            static LAST_MASKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+            let mask = |i: usize| u8::from(!named[i].is_null()) | (u8::from(host[i].is_some()) << 1);
+            let (reactive, composition) = (mask(4), mask(5));
+            let masks = reactive | (composition << 2);
+            if LAST_MASKS.load(Relaxed) != masks && LAST_MASKS.swap(masks, Relaxed) != masks {
+                if reactive == 1 || composition == 1 {
+                    tracing::warn!(
+                        reactive_missing = reactive == 1,
+                        composition_missing = composition == 1,
+                        "FSR upscaling: a title-supplied mask has no host texture"
+                    );
+                } else {
+                    tracing::info!(
+                        reactive = reactive == 3,
+                        composition = composition == 3,
+                        "FSR upscaling: mask bindings"
+                    );
+                }
+            }
+        }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
@@ -558,6 +587,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
+        crate::fsrrr::note_vectors(title.vectors_scale, title.render);
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
