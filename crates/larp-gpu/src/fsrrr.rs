@@ -296,6 +296,20 @@ fn hit_scale() -> f32 {
     })
 }
 
+/// The distance given to samples the title marks infinite but shaded (`LARP_FSR_RR_INF_HIT`):
+/// metres (above 0), `depth` (-1: the reflecting surface's own distance from the camera), or
+/// unset (0: the denoiser's infinity, as before). On glossy paint most samples are such (89 % of
+/// a car's bonnet reflecting a tree a few metres off), and at infinity the denoiser blurs and
+/// moves them as the horizon.
+fn inf_hit() -> f32 {
+    static S: OnceLock<f32> = OnceLock::new();
+    *S.get_or_init(|| match std::env::var("LARP_FSR_RR_INF_HIT").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("depth") => -1.0,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        None => 0.0,
+    })
+}
+
 /// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 0 the Y channel of the title's
 /// per-ray buffer (`t1+2`, default, `ray`: infinite where the ray missed, 0 where none was
 /// traced; the denoiser's virtual hit positions were noise with the X channel), 3 its X channel
@@ -499,7 +513,7 @@ cbuffer Constants : register(b0) {
     float rough_cut;
     float rough_scale;
     float hit_scale;
-    float pad;
+    float inf_hit;
 };
 Texture2D<float3> noisy : register(t0);
 Texture2D<float2> hit : register(t1);
@@ -556,7 +570,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         // a hit at infinity); 0 or less where no ray was traced (no sample).
         float h = hit[id.xy].y;
         if (isinf(h) && h > 0.0 && any(c > 0.0)) {
-            a = 65504.0;
+            // Infinite with radiance: a miss filled in with the environment, or (most of a
+            // glossy surface's samples, the screen-space pass's) a hit whose distance is not
+            // in this channel. `inf_hit` (LARP_FSR_RR_INF_HIT): above 0 a distance for them,
+            // below 0 the reflecting surface's own distance; 0 the denoiser's infinity.
+            if (inf_hit != 0.0) {
+                float d = inf_hit > 0.0 ? inf_hit : abs(depth_now[min(id.xy * 2, uint2(width, height) * 2 - 1)]) * -inf_hit;
+                a = isfinite(d) && d > 0.0 ? min(d, 65504.0) : 65504.0;
+            } else {
+                a = 65504.0;
+            }
         } else if (isfinite(h) && h > 0.0) {
             a = (flags & 2u) != 0u ? 65504.0 : min(h * hit_scale, 65504.0);
         }
@@ -1030,7 +1053,7 @@ fn tune(api: &ffx::Api, handle: ffx::Context) {
             None => format!("{name} {default}"),
         });
     }
-    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), upscale = ?upscale(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
+    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), upscale = ?upscale(), inf_hit = inf_hit(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1204,7 +1227,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         bits(cut[1]),
         bits(rough_scale()),
         bits(hit_scale()),
-        0,
+        bits(inf_hit()),
     ];
     // SAFETY: an open list, our heap, root signature and pipeline.
     unsafe {
@@ -1279,7 +1302,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     #[cfg(feature = "diagnostics")]
     {
         let mut inputs = vec![("title-filtered", output, 0x8, false), ("rr-raw", signal, 0x8, true), ("rr-depth", lin, 0x8, true),
-            ("rr-motion", mvs, 0x8, true), ("rr-normals", nrm, 0x8, true), ("rr-specular", spc, 0x8, true), ("rr-denoised", denoised, 0x8, true)];
+            ("rr-motion", mvs, 0x8, true), ("rr-normals", nrm, 0x8, true), ("rr-specular", spc, 0x8, true), ("rr-denoised", denoised, 0x8, true), ("title-hit", hit, 0x40, false)];
         if let Some(t) = debug.as_ref() {
             inputs.push(("rr-debug", t, 0x8, true));
         }
