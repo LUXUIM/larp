@@ -64,6 +64,19 @@ const S_NOP: u32 = 0xBF80_0000;
 /// Ported from the newer public source tree (GPL-3.0-or-later), its `by_hash/no_vignette.rs`.
 const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 
+/// The shadow tile classifier (`CS_ShadowTileClassify`) and the two raster classifiers: their
+/// packed tile flags go through the scalar R32_UINT view at table user-data 4, dword 480.
+const CLASSIFY_UINT: [u64; 3] = [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272];
+
+/// `LARP_CLASSIFY_UINT=0`: the classifiers take their tile flags as four-channel floats again, as
+/// before upstream v1.2.0 (1903165, eae4837), to tell whether the character trails of v1.2.0
+/// (upstream #2908) go with the classifiers working. The program digest ([`rules_for`]) carries
+/// the rule only when it applies, so the switch makes its own cached pipelines.
+fn classify_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_CLASSIFY_UINT").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
 fn no_vignette() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "1"))
@@ -386,9 +399,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT
+        // ([`classify_uint`] turns it off).
+        uint_buffer: (classify_uint() && CLASSIFY_UINT.contains(&h)).then_some((4, 480)),
     }
 }
 
