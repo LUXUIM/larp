@@ -768,16 +768,10 @@ mod sampler {
             rows.push(line("Private commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some((used, limit)) = crate::host::system_commit_bytes() {
                 let headroom = limit.saturating_sub(used);
-                rows.push(line(
-                    "System commit",
-                    format!(
-                        "{:.1} / {:.1} GB ({:.1} GB headroom)",
-                        gb(used),
-                        gb(limit),
-                        gb(headroom),
-                    ),
-                    Tone::Value,
-                ));
+                // Two rows: "used / limit (headroom)" on one was wider than the panel
+                // ([`COLUMNS`]) and ran over its own label.
+                rows.push(line("System commit", format!("{:.1} / {:.1} GB", gb(used), gb(limit)), Tone::Value));
+                rows.push(line("Commit headroom", format!("{:.1} GB", gb(headroom)), Tone::Value));
             }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
