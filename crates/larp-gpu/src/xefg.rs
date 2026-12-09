@@ -1,6 +1,8 @@
 // Adapted from Thanos Larp v5.5.1 (GPL-3.0).
-//! Intel XeSS frame generation (`LARP_XESS_FG=<2..4>`, the multiplier: 2x to 4x, within what the card offers) from
-//! Intel's `libxess_fg.dll` and `libxell.dll` in `LARP_XESS_PATH`. Unlike [`crate::dlssfg`], whose own pacer shows
+//! Intel XeSS frame generation from Intel's `libxess_fg.dll` and `libxell.dll` (`bin\\xess`, or `LARP_XESS_PATH`):
+//! named as the frame generator in the menu (`frame_generator = xess`, read at the start, the multiplier then the
+//! menu's frame generation, changed while it runs), or `LARP_XESS_FG=<2..4>` (a fixed multiplier, over the menu);
+//! 2x to 4x within what the card offers. Unlike [`crate::dlssfg`], whose own pacer shows
 //! the frames it generates, XeSS FG is a swap chain: Intel's proxy is made in place of ours ([`swap_chain`]) and
 //! generates and paces the frames itself at each present. It needs Intel's latency library (XeLL) beside it, whose
 //! markers carry each frame's present id.
@@ -153,10 +155,37 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
-fn asked() -> u32 {
+/// `LARP_XESS_FG`'s multiplier: 2 to 4; anything else, 0 (the menu decides).
+fn by_env() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| multiplier(std::env::var("LARP_XESS_FG").ok().as_deref()))
+}
+
+/// The multiplier fixed by `LARP_XESS_FG` (the menu's frame generation then changes nothing).
+pub(crate) fn by_variable() -> bool {
+    by_env() > 0
+}
+
+/// XeSS generates by what was asked: by `LARP_XESS_FG`, or as the menu's named generator.
+pub(crate) fn generating_named() -> bool {
+    by_variable() || crate::dlssfg::xess_named()
+}
+
+/// The multiplier asked for now: `LARP_XESS_FG`'s, else the menu's frame generation (1: off), at most 4x.
+fn asked() -> u32 {
+    match by_env() {
+        0 => (crate::dlssfg::asked_count() + 1).min(4),
+        n => n,
+    }
+}
+
+/// For the menu, with XeSS named but its swap chain not made: why.
+pub(crate) fn why_not_live() -> String {
+    match API.get() {
+        Some(Err(why)) => format!("XeSS Frame Generation not there: {why}"),
+        Some(Ok(_)) => "XeSS Frame Generation could not make its swap chain (see the log)".into(),
+        None => "XeSS Frame Generation starts with the next start (it presents through its own swap chain)".into(),
+    }
 }
 
 fn multiplier(value: Option<&str>) -> u32 {
@@ -175,9 +204,10 @@ fn xefg_multiplier_is_opt_in_and_bounded() {
     assert_eq!(multiplier(Some("4")), 4);
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs): by
+/// `LARP_XESS_FG`, or its swap chain made for the menu's choice.
 pub(crate) fn requested() -> bool {
-    asked() > 0
+    by_variable() || on()
 }
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
@@ -286,6 +316,9 @@ pub(crate) struct Running {
     flags: u32,
     enabled: bool,
     last_frame: Option<std::time::Instant>,
+    /// The frames interpolated to each now (multiplier - 1), and the most the card offers.
+    interpolated: u32,
+    most: u32,
 }
 
 // SAFETY: used under the presenter's lock, one thread at a time.
@@ -323,7 +356,8 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<(IDXGISwapChain3, Running)> {
-    if !requested() {
+    // Read at the start: the menu's file is applied before the title makes its swap chain.
+    if !generating_named() {
         return None;
     }
     let api = api()?;
@@ -335,6 +369,8 @@ pub(crate) fn swap_chain(
         flags: INIT_INVERTED_DEPTH,
         enabled: false,
         last_frame: None,
+        interpolated: 0,
+        most: 0,
     };
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut r.xell) } != SUCCESS || r.xell.is_null() {
@@ -422,7 +458,8 @@ pub(crate) fn swap_chain(
         }
         return None;
     }
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations);
+    // At least one: frame generation off in the menu pauses it ([`tag`]) rather than asking for none.
+    let interpolated = (asked().max(2) - 1).min(props.max_supported_interpolations);
     // SAFETY: as above.
     let proxy = unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()?;
     if unsafe { (api.set_interpolated)(fg, interpolated) } != SUCCESS {
@@ -439,6 +476,8 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
+    r.interpolated = interpolated;
+    r.most = props.max_supported_interpolations;
     LIVE.store(true, Relaxed);
     Some((proxy, r))
 }
@@ -471,6 +510,20 @@ pub(crate) fn tag(
         .replace(now)
         .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32() * 1000.0);
     let input = crate::dlssfg::take_for_xefg();
+    // Off in the menu (frame generation off, or another generator named): presented as it is.
+    let multiplier = asked();
+    if !generating_named() || multiplier < 2 {
+        set_enabled(api, r, false);
+        return;
+    }
+    let interpolated = (multiplier - 1).min(r.most);
+    if interpolated != r.interpolated {
+        // SAFETY: a live context.
+        if unsafe { (api.set_interpolated)(r.fg, interpolated) } == SUCCESS {
+            tracing::info!(multiplier = interpolated + 1, "XeSS frame generation: multiplier changed");
+            r.interpolated = interpolated;
+        }
+    }
     let (Some(input), Some((hudless, hudless_state))) = (input, hudless) else {
         COUNTS[NO_INPUTS].fetch_add(1, Relaxed);
         set_enabled(api, r, false);
