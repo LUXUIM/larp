@@ -298,7 +298,32 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k || same_number(v, &k))).unwrap_or_else(|| default_of(o))
+}
+
+/// Whether two option values are the same number (`1` and `1.00`: the live controls write
+/// floats with two decimals).
+fn same_number(a: &str, b: &str) -> bool {
+    match (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+        (Ok(a), Ok(b)) => (a - b).abs() < 0.005,
+        _ => false,
+    }
+}
+
+/// The `controls.ini` rows the mouse code applies at once (its live store, which writes the
+/// file too, as the classic F10 Controls tab, `[` / `]` and F8 do). `Some(result)` for those;
+/// `None` for any other key.
+fn set_live_control(key: &str, value: &str) -> Option<Result<PathBuf, String>> {
+    use crate::modules::gameinput::mouse;
+    Some(match key {
+        "sensitivity" => mouse::set_sensitivity(value.trim().parse::<f32>().unwrap_or(1.0)),
+        "invert_y" => mouse::set_invert_y(value == "1"),
+        "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+        "vehicle_auto_center" => {
+            mouse::set_vehicle_auto_center_mode(mouse::AutoCenterMode::parse(value).unwrap_or_default())
+        }
+        _ => return None,
+    })
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -394,6 +419,14 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         match o.store {
             Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
             Store::Controls => {
+                // The mouse code's own rows apply at once (after GreedTV92's live F10 Controls fix).
+                if let Some(saved) = set_live_control(o.key, value) {
+                    match saved {
+                        Ok(_) => println!("settings       menu: {} -> {}", o.key, name(o.values[to].1)),
+                        Err(e) => println!("settings       menu: controls.ini not written ({e})"),
+                    }
+                    return;
+                }
                 if let Err(e) = set_controls_value(o.key, value) {
                     println!("settings       menu: controls.ini not written ({e})");
                 }
@@ -666,6 +699,18 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_float_controls_match_their_rows() {
+        let i = STARTS.iter().position(|o| o.key == "sensitivity").expect("sensitivity row");
+        let vals = STARTS[i].values;
+        for (written, row) in [("1.00", "1"), ("1.50", "1.5"), ("0.25", "0.25"), ("2.00", "2")] {
+            assert_eq!(vals.iter().position(|(v, _)| *v == written || same_number(v, written)),
+                vals.iter().position(|(v, _)| *v == row), "{written}");
+        }
+        assert!(!same_number("auto", "1"));
+        assert!(!same_number("1", "1.25"));
+    }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of
