@@ -212,6 +212,21 @@ pub fn status() -> String {
     }
 }
 
+/// For the F9 panel: `None` while Anti-Lag 2 is not asked for (or XeLL stands in for it); else the key of a
+/// word for how it stands: on, paused while frame generation paces the queue, not available (the driver gave
+/// no interface; the menu and the log say why), or waiting for the game tick that hands it to the driver.
+pub(crate) fn panel_state() -> Option<&'static str> {
+    if crate::xefg::on() || !wanted() {
+        return None;
+    }
+    Some(match API.get() {
+        Some(Err(_)) => "perf.antilag_unavailable",
+        _ if generating() && !paired() => "perf.antilag_paused",
+        Some(Ok(_)) if GIVEN.load(Relaxed) == MODE_ON => "menu.choice.on",
+        _ => "perf.antilag_waiting",
+    })
+}
+
 /// The mode a tick gives the driver: on while asked for, except while frame
 /// generation runs and the pairing with it (`LARP_ANTILAG2_FG=1`) is not
 /// asked for. Without the pairing the driver is told off once as soon as

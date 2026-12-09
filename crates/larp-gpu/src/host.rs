@@ -15460,8 +15460,11 @@ impl Meter {
 /// `LARP_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
 /// "dev" for any other build.
 pub fn build_name() -> &'static str {
-    match option_env!("LARP_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
+    // LARP_BUILD names it at compile time; else the version `build.rs` read (a release's, or the checkout's
+    // `git describe`); else "dev".
+    match (option_env!("LARP_BUILD"), option_env!("LARP_VERSION")) {
+        (Some(name), _) if !name.trim().is_empty() => name.trim(),
+        (_, Some(version)) if !version.trim().is_empty() => version.trim(),
         _ => "dev",
     }
 }
@@ -17007,6 +17010,18 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// The host adapter's name as the driver gives it (for the performance panel); empty if it cannot say.
+    pub(crate) fn adapter_name(&self) -> String {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                String::from_utf16_lossy(&d.Description[..end]).trim().to_owned()
+            })
+            .unwrap_or_default()
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

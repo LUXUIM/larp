@@ -11,6 +11,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    version();
     passes();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -28,6 +29,37 @@ fn main() {
         build.define("NDEBUG", None);
     }
     build.compile("larp_d3d12ma");
+}
+
+/// The build the F9 panel and the F10 title row name (`host::build_name`), so a bug report can say which
+/// build it saw: `LARP_RELEASE_VERSION` where set (a release), else the checkout's `git describe --tags
+/// --always` (the tag it is at, or past it by n commits), else none ("dev"). Watched: HEAD and the branch it
+/// names, so a commit or a checkout makes it again.
+fn version() {
+    println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let git = root.join(".git");
+    if git.is_dir() {
+        let head = git.join("HEAD");
+        println!("cargo:rerun-if-changed={}", head.display());
+        if let Some(branch) = std::fs::read_to_string(&head).ok().and_then(|h| h.trim().strip_prefix("ref: ").map(str::to_owned)) {
+            let branch = git.join(branch);
+            if branch.is_file() {
+                println!("cargo:rerun-if-changed={}", branch.display());
+            }
+        }
+    }
+    let version = std::env::var("LARP_RELEASE_VERSION")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let out = Command::new("git").args(["describe", "--tags", "--always"]).current_dir(&root).output().ok()?;
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()).filter(|v| !v.is_empty())
+        });
+    if let Some(version) = version {
+        println!("cargo:rustc-env=LARP_VERSION={version}");
+    }
 }
 
 /// The same search as `apps/larp/build.rs`.

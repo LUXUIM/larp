@@ -1520,6 +1520,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    // The build beside the title, dim: bug reports ask "which version?", and in borderless play the
+    // window caption that names it is out of sight (upstream #3418, for the classic panel).
+    let title_width = c.width(&v.title, (TITLE_FACE, geo.px(37.0), 400));
+    c.text(geo.x(33.0) + title_width + geo.s(14.0), geo.y(45.0), larp_gpu::build_name(), (BODY_FACE, geo.px(20.0), 400), DIM);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown

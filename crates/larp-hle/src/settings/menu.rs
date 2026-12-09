@@ -1059,6 +1059,17 @@ fn title_row(page: usize) -> Row {
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
         .sum();
+    // The panel names its own build beside the heading (upstream #3418): bug
+    // reports ask "which version?", and in borderless play the window
+    // caption with the version is off-screen. Skipped when a long localized
+    // heading would touch the tabs.
+    let heading = larp_core::i18n::text("menu.title");
+    let build = larp_gpu::build_name();
+    let at = 2 + larp_core::i18n::display_width(heading) as u16;
+    let room = (COLUMNS - 2).saturating_sub(tabs_width);
+    if at + 2 + larp_core::i18n::display_width(build) as u16 <= room {
+        title.push(span(at, build.to_owned(), Tone::Dim));
+    }
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
     for (i, name) in page_names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };

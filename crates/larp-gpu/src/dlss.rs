@@ -1170,6 +1170,8 @@ struct Context {
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     xess: Option<crate::xess::Context>,
+    /// The upscaler it was made for ([`DLSS`], [`FSR`], [`DITTO`] or [`XESS`]), for the performance panel.
+    kind: u32,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1189,6 +1191,20 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Dispatches so far, and the upscaler of the last ([`OWN`] before the first), for the performance panel.
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static LAST_KIND: AtomicU32 = AtomicU32::new(OWN);
+
+/// For the performance panel: the dispatches so far, the upscaler of the last, and its render width and
+/// height, then its output width and height (0 before the first).
+pub(crate) fn last_upscale() -> (u64, u32, [u32; 4]) {
+    (DISPATCHES.load(Relaxed), LAST_KIND.load(Relaxed), SIZES.each_ref().map(|s| s.load(Relaxed)))
+}
+
+/// For the performance panel: [`upscaler`], but [`OWN`] in a run where none of the layer's can answer.
+pub(crate) fn told() -> u32 {
+    if NOT_USED.get().is_some() { OWN } else { upscaler() }
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1304,6 +1320,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
+        kind: upscaler,
         xess: (upscaler == XESS).then(|| {
             clear_cached_feature();
             crate::xess::create(read(desc, 0x10), [read(desc, 0x14), read(desc, 0x18)])
@@ -1644,6 +1661,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    LAST_KIND.store(ctx.kind, Relaxed);
+    DISPATCHES.fetch_add(1, Relaxed);
     if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
