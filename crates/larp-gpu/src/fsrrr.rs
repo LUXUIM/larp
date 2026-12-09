@@ -733,7 +733,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// (the same roughness weight), its value in place of the pass's, encoded as the pass writes it.
 /// `PACKED` 1: the R32_UINT target, packed by the title's own R9G9B9E5 encoder.
 const BYPASS: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=1))"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=1)), SRV(t2)"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -741,9 +741,11 @@ cbuffer Constants : register(b0) {
     float rough_to;
     uint split_x;
     float scale;
-    uint pad0;
+    uint on_card;
     uint pad1;
 };
+// The title's exposure pair, as its pass reads it (`on_card` 1; else `scale`).
+ByteAddressBuffer exposure : register(t2);
 Texture2D<float4> g_normals : register(t0);
 Texture2D<float4> composed : register(t1);
 #if PACKED
@@ -780,7 +782,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (w <= 0.0) {
         return;
     }
-    float3 c = composed[id.xy].rgb * scale;
+    float k = on_card != 0u ? asfloat(exposure.Load(0)) * asfloat(exposure.Load(4)) : scale;
+    if (!(k > 0.0) || !isfinite(k)) {
+        return;
+    }
+    float3 c = composed[id.xy].rgb * k;
     if (!all(isfinite(c))) {
         return;
     }
@@ -1490,9 +1496,13 @@ pub(crate) struct Temporal {
     pub packed_out: usize,
     /// cb+0x2A0 (0: the float result is written).
     pub packed: Option<u32>,
-    /// Dwords 0 and 1 of the constants at `t0+22`: the exposure the current frame is taken in by
-    /// and the one its result is written out with.
+    /// Dwords 0 and 1 of the view at `t0+22`: the exposure the current frame is taken in by
+    /// and the one its result is written out with, read from title memory (a constant view).
     pub exposure: Option<[f32; 2]>,
+    /// The host copy of that view's bytes, read on the card (preferred: what the pass reads).
+    pub exposure_on_card: Option<(ID3D12Resource, u64)>,
+    /// What kind of view it is (for logs).
+    pub exposure_view: &'static str,
 }
 
 /// After the title's temporal pass: the composite's value in place of its result where the
@@ -1510,16 +1520,18 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
         skip_bypass(&format!("it reads {:#x}, not the composite's {:#x}", t.input, c.output));
         return false;
     }
-    let (Some(packed), Some(exposure)) = (t.packed, t.exposure) else {
-        skip_bypass(&format!("its constants were not readable (cb+0x2A0 {:?}, exposure {:?})", t.packed, t.exposure));
+    let Some(packed) = t.packed else {
+        skip_bypass("its shared constants (cb+0x2A0) were not readable");
         return false;
     };
     let packed = packed != 0;
-    let scale = exposure[0] * exposure[1];
-    if !scale.is_finite() || scale <= 0.0 {
-        skip_bypass(&format!("its exposure is {exposure:?}"));
+    let on_card = t.exposure_on_card.as_ref();
+    let scale = t.exposure.map_or(0.0, |e| e[0] * e[1]);
+    if on_card.is_none() && (!scale.is_finite() || scale <= 0.0) {
+        skip_bypass(&format!("its exposure ({} view) has no host copy and reads {:?}", t.exposure_view, t.exposure));
         return false;
     }
+    let exposure = t.exposure;
     let Some(host) = crate::host::host() else { return false };
     let device = &host.device;
     let as_this = |r: usize| r as This;
@@ -1585,7 +1597,10 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
     uav_barrier(list);
     let cut = rough_cutoffs();
     let bits = f32::to_bits;
-    let constants: [u32; 8] = [c.size[0], c.size[1], bits(cut[0]), bits(cut[1]), c.split, bits(scale), 0, 0];
+    let constants: [u32; 8] = [c.size[0], c.size[1], bits(cut[0]), bits(cut[1]), c.split, bits(scale), u32::from(on_card.is_some()), 0];
+    if let Some((buffer, _)) = on_card {
+        list.keep(buffer);
+    }
     // SAFETY: an open list, our heap, root signature and pipeline.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -1593,6 +1608,7 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
         list.list.SetPipelineState(&made.pso);
         list.list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, gpu);
+        list.list.SetComputeRootShaderResourceView(2, on_card.map_or(0, |&(_, at)| at));
         list.list.Dispatch(c.size[0].div_ceil(8), c.size[1].div_ceil(8), 1);
     }
     uav_barrier(list);
@@ -1601,12 +1617,13 @@ pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
     static FIRST: AtomicBool = AtomicBool::new(false);
     static LAST_EXPOSURE: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
     if !FIRST.swap(true, Relaxed) {
-        tracing::info!(packed, ?exposure, format = ?od.Format, "FSR Ray Regeneration: first frame past the title's temporal pass");
+        tracing::info!(packed, ?exposure, view = t.exposure_view, on_card = on_card.is_some(), format = ?od.Format, "FSR Ray Regeneration: first frame past the title's temporal pass");
     }
     let mut last = LAST_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != exposure {
-        tracing::debug!(?exposure, "FSR Ray Regeneration: the temporal pass's exposure");
-        *last = exposure;
+    let now = exposure.unwrap_or_default();
+    if *last != now {
+        tracing::debug!(?exposure, "FSR Ray Regeneration: the temporal pass's exposure (title memory)");
+        *last = now;
     }
     true
 }

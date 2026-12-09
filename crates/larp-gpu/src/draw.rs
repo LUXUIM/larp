@@ -7414,6 +7414,41 @@ impl State {
         crate::host::read_into((address + u64::from(offset)) as *const u8, &mut bytes).then(|| u32::from_le_bytes(bytes))
     }
 
+    /// The host copy of the bytes the view in entry `entry` of the table at root `slot` reads:
+    /// the copy's buffer and the host GPU address of the view's first byte.
+    fn table_buffer_on_card(&self, compute: bool, slot: u8, entry: u32) -> Option<(ID3D12Resource, u64)> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(entry) * 32)?;
+        let (copy, address) = match view {
+            View::Constant(address, size) if address != 0 && size != 0 => (crate::shadow::find(address, u64::from(size))?, address),
+            ref v => {
+                let (found, address, _) = crate::descriptor::host::buffer_copy(v)?;
+                (found.shared(), address)
+            }
+        };
+        copy.offset_in(address)?;
+        Some((copy.buffer.clone(), copy.gpu(address)))
+    }
+
+    /// What kind of view entry `entry` of the table at root `slot` holds (for logs).
+    fn table_view_kind(&self, compute: bool, slot: u8, entry: u32) -> &'static str {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return "no table";
+        };
+        match crate::descriptor::view(table + u64::from(entry) * 32) {
+            None => "no view",
+            Some(View::Constant(..)) => "constant",
+            Some(View::Shader(r, _)) if crate::resource::buffer_bytes(r as This).is_some() => "shader buffer",
+            Some(View::Shader(..)) => "shader texture",
+            Some(View::Unordered(..)) => "unordered",
+            Some(View::Placed(true, ..)) => "placed unordered",
+            Some(View::Placed(false, ..)) => "placed shader",
+            Some(View::Sampler(_) | View::ConsoleSampler(_)) => "sampler",
+        }
+    }
+
     /// FSR Ray Regeneration (`crate::fsrrr`, `LARP_FSR_RR=1`): after the dispatch of `p` just
     /// recorded on `list`, what the denoiser takes from the title's reflection passes.
     fn ray_regeneration(&mut self, list: &HostList, p: &HostPipeline) {
@@ -7450,6 +7485,8 @@ impl State {
                 packed_out: t(1, 18),
                 packed: word(129, 0x2A0),
                 exposure: word(22, 0).zip(word(22, 4)).map(|(a, b)| [f32::from_bits(a), f32::from_bits(b)]),
+                exposure_on_card: self.table_buffer_on_card(true, 0, 22),
+                exposure_view: self.table_view_kind(true, 0, 22),
             };
             if crate::fsrrr::after_temporal(list, &temporal) {
                 self.after_foreign(list);
