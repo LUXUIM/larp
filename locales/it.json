@@ -611,6 +611,17 @@
     "status.taken_next_start": "Preso al prossimo avvio.",
     "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
     "status.upscaler_missing": "{0} non presente: {1}.",
-    "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+    "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+    "look.section.hdr": "HDR",
+    "setting.film_grain.about": "Sperimentale: il rumore che il gioco sovrappone all'immagine. Disattivato lo rimuove. Non ancora confermato in gioco. Solo versione 1.0.2.1 del gioco.",
+    "setting.film_grain.label": "Grana della pellicola",
+    "setting.hdr.about": "L'immagine in HDR10 su uno schermo che Windows ha in modalità HDR; il gioco produce allora la propria immagine HDR. Disattivato è l'immagine SDR.",
+    "setting.hdr.label": "Uscita HDR10",
+    "setting.hdr_paper_white.about": "La luminosità delle parti SDR (HUD e menu) su un'uscita HDR10. Ha effetto subito, senza riavviare.",
+    "setting.hdr_paper_white.label": "Bianco carta HDR (nit)",
+    "setting.hdr_peak_nits.about": "La luminosità di picco dello schermo come viene comunicata al gioco, a cui punta la sua mappatura dei toni HDR. Il valore predefinito è quello dichiarato dallo schermo.",
+    "setting.hdr_peak_nits.label": "Luminosità di picco HDR (nit)",
+    "setting.lens_flares.about": "Sperimentale: i riflessi che le luci intense e il sole lasciano sull'obiettivo. Disattivato li rimuove. Non ancora confermato in gioco. Solo versione 1.0.2.1 del gioco.",
+    "setting.lens_flares.label": "Riflessi dell'obiettivo"
   }
 }

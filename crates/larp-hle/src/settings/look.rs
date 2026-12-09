@@ -93,7 +93,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["*console", "+display_mode", "+hdr", "resolution", "frame_rate", "sync_interval"],
             ),
             ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.effects", &["vignette"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart", "*factory_reset"]),
@@ -2468,6 +2469,21 @@ mod tests {
         assert!(untested_order("texture_distance_all") < untested_order("water_quality"));
         assert!(untested_order("water_quality") < untested_order("volumetrics_quality"));
         assert_eq!(untested_order("nonexistent_setting"), usize::MAX);
+    }
+
+    #[test]
+    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(
+                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
     }
 
     #[test]
