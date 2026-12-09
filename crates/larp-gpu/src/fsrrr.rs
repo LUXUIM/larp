@@ -199,6 +199,8 @@ pub(crate) struct Inputs {
     pub noisy: usize,
     /// Hit distances from SSR and the ray-traced fallback, half size (`t1+2`, X channel).
     pub hit: usize,
+    /// The R32_FLOAT buffer beside it (`t1+7`), for `LARP_FSR_RR_HIT=surface`.
+    pub hit_surface: usize,
     /// The filters' full-size result (`t1+9`).
     pub output: usize,
     /// The G-buffer's octahedral normals and gloss (`t0+115`) and F0 (`t0+83`), full size.
@@ -213,6 +215,8 @@ struct MotionGuide {
     scale: [f32; 2],
     render: [u32; 2],
     presented: u64,
+    /// The title's motion vector texture the upscaler was given.
+    vectors: usize,
 }
 
 impl MotionGuide {
@@ -232,11 +236,31 @@ impl MotionGuide {
 static VECTORS: Mutex<Option<MotionGuide>> = Mutex::new(None);
 
 /// The title's upscaler dispatch gave this motion vector scale for this render size.
-pub(crate) fn note_vectors(scale: [f32; 2], render: [u32; 2]) {
+pub(crate) fn note_vectors(scale: [f32; 2], render: [u32; 2], vectors: usize) {
     if on() {
         *VECTORS.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(MotionGuide { scale, render, presented: crate::queue::presented() });
+            Some(MotionGuide { scale, render, presented: crate::queue::presented(), vectors });
     }
+}
+
+/// A factor on the motion vectors (`LARP_FSR_RR_MV_SCALE`, default 1; -1 turns them round).
+fn motion_factor() -> f32 {
+    static F: OnceLock<f32> = OnceLock::new();
+    *F.get_or_init(|| {
+        std::env::var("LARP_FSR_RR_MV_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v != 0.0).unwrap_or(1.0)
+    })
+}
+
+/// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 0 the title's per-ray distance
+/// (`t1+2`, default, `ray`), 1 the reflecting surface's buffer (`t1+7`, `surface`), 2 every
+/// traced sample as a hit at infinity (`far`).
+fn hit_source() -> u32 {
+    static S: OnceLock<u32> = OnceLock::new();
+    *S.get_or_init(|| match std::env::var("LARP_FSR_RR_HIT").ok().as_deref().map(str::trim) {
+        Some("surface") => 1,
+        Some("far") => 2,
+        _ => 0,
+    })
 }
 
 /// The frame's jitter in render pixels, as the title last asked FSR for it (f32 bits), and the
@@ -309,21 +333,24 @@ fn temporal_for_denoiser() {
         return;
     }
     // SAFETY: writable `.data` of the verified build's mapped image, read by the title every
-    // frame; four-byte aligned words.
+    // frame; four-byte aligned words. All are read before any is written: either every one is
+    // the stock value (or ours) and all are set, or none is touched.
     unsafe {
-        for &(rva, stock, ours) in &TEMPORAL {
-            let word = (base + rva) as *mut u32;
-            let now = word.read_volatile();
-            if now == ours {
-                continue;
+        let now: Vec<u32> = TEMPORAL.iter().map(|&(rva, ..)| ((base + rva) as *const u32).read_volatile()).collect();
+        if TEMPORAL.iter().zip(&now).any(|(&(_, stock, ours), &v)| v != stock && v != ours) {
+            REFUSED.store(true, Relaxed);
+            let found: Vec<String> = TEMPORAL
+                .iter()
+                .zip(&now)
+                .map(|(&(rva, stock, _), &v)| format!("{rva:#x}={v:#x} ({}; stock {})", f32::from_bits(v), f32::from_bits(stock)))
+                .collect();
+            tracing::warn!("FSR Ray Regeneration: the title's reflection temporal settings are not all stock; none changed: {}", found.join(", "));
+            return;
+        }
+        for (&(rva, _, ours), &v) in TEMPORAL.iter().zip(&now) {
+            if v != ours {
+                ((base + rva) as *mut u32).write_volatile(ours);
             }
-            if now != stock {
-                REFUSED.store(true, Relaxed);
-                tracing::warn!(rva = format_args!("{rva:#x}"), now = format_args!("{now:#x}"), stock = format_args!("{stock:#x}"),
-                    "FSR Ray Regeneration: the title's reflection temporal setting is not its stock value; left alone");
-                return;
-            }
-            word.write_volatile(ours);
         }
     }
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -477,7 +504,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float h = hit[id.xy].x;
     float a = -1.0;
     if (isfinite(h) && h > 0.0) {
-        a = h;
+        a = (flags & 2u) != 0u ? 65504.0 : h;
     } else if (isfinite(h) && h < 0.0 && any(c > 0.0)) {
         a = 65504.0;
     }
@@ -905,7 +932,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     let depths = *DEPTHS.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(noisy), Some(hit), Some(output), Some(normals), Some(specular), Some(motion), Some(depth)) = (
         look(inputs.noisy, false),
-        look(inputs.hit, false),
+        look(if hit_source() == 1 { inputs.hit_surface } else { inputs.hit }, false),
         look(inputs.output, true),
         look(inputs.normals, false),
         look(inputs.specular, false),
@@ -919,8 +946,9 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     // SAFETY: live resources.
     let (nd, hd, od) = unsafe { (noisy.GetDesc(), hit.GetDesc(), output.GetDesc()) };
     let size = [nd.Width as u32, nd.Height];
-    if readable(hd.Format) != DXGI_FORMAT_R16G16_FLOAT || hd.Width != nd.Width || hd.Height != nd.Height {
-        skip("the reflection hit texture is not R16G16_FLOAT at the signal size");
+    let hit_format = if hit_source() == 1 { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R16G16_FLOAT };
+    if readable(hd.Format) != hit_format || hd.Width != nd.Width || hd.Height != nd.Height {
+        skip(&format!("the reflection hit texture is not {hit_format:?} at the signal size"));
         return false;
     }
     if nd.Format != DXGI_FORMAT_R11G11B10_FLOAT
@@ -940,6 +968,21 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         skip("no recent upscaler motion vector scale for this reflection render size");
         return false;
     };
+    let motion_to_uv = motion_to_uv.map(|v| v * motion_factor());
+    static SAID_VECTORS: AtomicBool = AtomicBool::new(false);
+    if let Some(v) = vectors
+        && !SAID_VECTORS.swap(true, Relaxed)
+    {
+        let same = v.vectors == inputs.motion;
+        let log = if same { tracing::Level::INFO } else { tracing::Level::WARN };
+        if log == tracing::Level::INFO {
+            tracing::info!(upscaler = format_args!("{:#x}", v.vectors), ours = format_args!("{:#x}", inputs.motion), factor = motion_factor(), hit = hit_source(),
+                "FSR Ray Regeneration: the motion vectors are the upscaler's");
+        } else {
+            tracing::warn!(upscaler = format_args!("{:#x}", v.vectors), ours = format_args!("{:#x}", inputs.motion), factor = motion_factor(), hit = hit_source(),
+                "FSR Ray Regeneration: the motion vectors (t0+66) are not the texture the upscaler is given");
+        }
+    }
     let Some(cam) = camera() else {
         skip("no camera of the title's yet");
         return false;
@@ -1041,7 +1084,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         bits(cam.back[0]),
         bits(cam.back[1]),
         bits(cam.back[2]),
-        u32::from(depth_was.is_some()),
+        u32::from(depth_was.is_some()) | (u32::from(hit_source() == 2) << 1),
         bits(cut[1]),
         bits(rough_scale()),
         0,
@@ -1143,7 +1186,7 @@ mod tests {
 
     #[test]
     fn motion_scale_requires_a_recent_frame_at_the_same_resolution() {
-        let guide = MotionGuide { scale: [1.0, -1.0], render: [1920, 1088], presented: 10 };
+        let guide = MotionGuide { scale: [1.0, -1.0], render: [1920, 1088], presented: 10, vectors: 0 };
         assert_eq!(guide.to_uv([1920, 1088], 11), Some([1.0 / 1920.0, -1.0 / 1088.0]));
         assert_eq!(guide.to_uv([1706, 960], 11), None);
         assert_eq!(guide.to_uv([1920, 1088], 12), None);
