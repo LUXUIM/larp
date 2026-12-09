@@ -427,12 +427,13 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
     let result = unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) };
-    // `ffxQueryDescUpscaleGetJitterOffset`: header, then the title's two output pointers. The
-    // title asks at the start of its frame, before its reflections: the frame's jitter for the
-    // reflection denoiser (`crate::fsrrr`).
-    if kind == ffx::QUERY_UPSCALE_JITTER_OFFSET && result == ffx::OK && copy[2] != 0 && copy[3] != 0 {
+    // `ffxQueryDescUpscaleGetJitterOffset`: header, index and phase count (one word), then the
+    // title's two output pointers (as `crate::dlss::query` reads them). The title asks at the
+    // start of its frame, before its reflections: the frame's jitter for the reflection
+    // denoiser (`crate::fsrrr`).
+    if kind == ffx::QUERY_UPSCALE_JITTER_OFFSET && result == ffx::OK && copy[3] != 0 && copy[4] != 0 {
         // SAFETY: the title's two floats, just written by the runtime.
-        let jitter = unsafe { [(copy[2] as *const f32).read_unaligned(), (copy[3] as *const f32).read_unaligned()] };
+        let jitter = unsafe { [(copy[3] as *const f32).read_unaligned(), (copy[4] as *const f32).read_unaligned()] };
         crate::fsrrr::note_jitter(jitter);
     }
     Some(result)

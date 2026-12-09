@@ -287,14 +287,17 @@ fn motion_factor() -> f32 {
     })
 }
 
-/// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 0 the title's per-ray distance
-/// (`t1+2`, default, `ray`), 1 the reflecting surface's buffer (`t1+7`, `surface`), 2 every
-/// traced sample as a hit at infinity (`far`).
+/// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 0 the Y channel of the title's
+/// per-ray buffer (`t1+2`, default, `ray`: infinite where the ray missed, 0 where none was
+/// traced; the denoiser's virtual hit positions were noise with the X channel), 3 its X channel
+/// (`x`), 1 the reflecting surface's buffer (`t1+7`, `surface`), 2 every traced sample as a hit
+/// at infinity (`far`).
 fn hit_source() -> u32 {
     static S: OnceLock<u32> = OnceLock::new();
     *S.get_or_init(|| match std::env::var("LARP_FSR_RR_HIT").ok().as_deref().map(str::trim) {
         Some("surface") => 1,
         Some("far") => 2,
+        Some("x") => 3,
         _ => 0,
     })
 }
@@ -537,12 +540,23 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The title's hit distance: above 0 a hit; -1 a miss, the shading pass having filled in the
     // environment (a hit at infinity, as the denoiser marks a fully exposed sample: FP16 max);
     // 0 no ray traced there (budgeted out): negative, the denoiser's "no sample here".
-    float h = hit[id.xy].x;
     float a = -1.0;
-    if (isfinite(h) && h > 0.0) {
-        a = (flags & 2u) != 0u ? 65504.0 : h;
-    } else if (isfinite(h) && h < 0.0 && any(c > 0.0)) {
-        a = 65504.0;
+    if ((flags & 4u) != 0u) {
+        // The Y channel: a distance; infinite where the ray missed (the environment filled in:
+        // a hit at infinity); 0 or less where no ray was traced (no sample).
+        float h = hit[id.xy].y;
+        if (isinf(h) && h > 0.0 && any(c > 0.0)) {
+            a = 65504.0;
+        } else if (isfinite(h) && h > 0.0) {
+            a = (flags & 2u) != 0u ? 65504.0 : min(h, 65504.0);
+        }
+    } else {
+        float h = hit[id.xy].x;
+        if (isfinite(h) && h > 0.0) {
+            a = (flags & 2u) != 0u ? 65504.0 : h;
+        } else if (isfinite(h) && h < 0.0 && any(c > 0.0)) {
+            a = 65504.0;
+        }
     }
     o_signal[id.xy] = float4(c, a);
 
@@ -1120,7 +1134,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         bits(cam.back[0]),
         bits(cam.back[1]),
         bits(cam.back[2]),
-        u32::from(depth_was.is_some()) | (u32::from(hit_source() == 2) << 1),
+        u32::from(depth_was.is_some()) | (u32::from(hit_source() == 2) << 1) | (u32::from(hit_source() == 0) << 2),
         bits(cut[1]),
         bits(rough_scale()),
         0,

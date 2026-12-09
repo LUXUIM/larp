@@ -1411,11 +1411,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            let jitter = [halton(i, 2) - 0.5, halton(i, 3) - 0.5];
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(jitter[0]);
+                y.write(jitter[1]);
             }
+            crate::fsrrr::note_jitter(jitter);
             FFX_OK
         }
         QUERY_GPU_MEMORY => {
