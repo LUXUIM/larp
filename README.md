@@ -14,6 +14,23 @@ developer or publisher.
 
 ---
 
+## Launcher for the AMD / RDNA 4 Builds
+
+<a href="https://github.com/JinShinNori/sousatrashbin-rdna4-launcher/releases/latest"><img src="docs/images/rdna4-launcher.webp" alt="SousaTrashBIN RDNA4 AMD Launcher home screen" width="720"></a>
+
+**[⬇ Download the launcher (latest release)](https://github.com/JinShinNori/sousatrashbin-rdna4-launcher/releases/latest)** · [Source & README](https://github.com/JinShinNori/sousatrashbin-rdna4-launcher)
+
+A Windows launcher for this fork's AMD / RDNA 4 builds, made by **[JinShinNori](https://github.com/JinShinNori/sousatrashbin-rdna4-launcher)** (GPL-3.0, community-made, not part of this repository's code):
+
+- Graphics, upscaler (FSR, XeSS), frame generation and controls settings in one window, without editing `launch.ps1`.
+- One-click **shader + pipeline pre-warm**, with a status card that says when a re-warm is needed.
+- Checks this repository's releases for new AMD builds, and downloads them with SHA-256 verification and a backup.
+- Save export / import and backups, Agility SDK / SDL3 repair, optional trainer installs.
+
+**How to use it:** get a **FULL** AMD package from [Releases](https://github.com/SousaTrashBin/larp/releases), extract the launcher ZIP anywhere, run `SousaTrashBIN RDNA4 AMD.exe`, point **Launcher Location** at your `Larp\` folder and click **Load**. It ships no game files and no Larp runtime. Its *Ultimate Edition* option only tells the layer which add-on you own (`LARP_OWNED`); turn it on only if you own it.
+
+---
+
 ## Documentation Hub
 
 | Guide | What It Covers |
@@ -24,6 +41,7 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **[RDNA 4 Launcher (community)](https://github.com/JinShinNori/sousatrashbin-rdna4-launcher)** | A graphical launcher for the AMD builds: settings, pre-warm, verified updates, saves ([download](https://github.com/JinShinNori/sousatrashbin-rdna4-launcher/releases/latest)) |
 
 ---
 
@@ -127,6 +145,7 @@ cargo build --release -p larp
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+- **[SousaTrashBIN RDNA4 AMD Launcher](https://github.com/JinShinNori/sousatrashbin-rdna4-launcher)** by JinShinNori (`GPL-3.0`), the community launcher linked above; maintained separately.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
 
