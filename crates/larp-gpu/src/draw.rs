@@ -7398,6 +7398,22 @@ impl State {
         }
     }
 
+    /// The dword at byte `offset` of the constant view in entry `entry` of the table at root
+    /// `slot`, read from title memory.
+    fn table_word(&self, compute: bool, slot: u8, entry: u32, offset: u32) -> Option<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let View::Constant(address, size) = crate::descriptor::view(table + u64::from(entry) * 32)? else {
+            return None;
+        };
+        if address == 0 || offset.checked_add(4)? > size {
+            return None;
+        }
+        let mut bytes = [0u8; 4];
+        crate::host::read_into((address + u64::from(offset)) as *const u8, &mut bytes).then(|| u32::from_le_bytes(bytes))
+    }
+
     /// FSR Ray Regeneration (`crate::fsrrr`, `LARP_FSR_RR=1`): after the dispatch of `p` just
     /// recorded on `list`, what the denoiser takes from the title's reflection passes.
     fn ray_regeneration(&mut self, list: &HostList, p: &HostPipeline) {
@@ -7422,6 +7438,20 @@ impl State {
                 motion: t(0, 66),
             };
             if crate::fsrrr::after_spatial(list, &inputs) {
+                self.after_foreign(list);
+            }
+        } else if hash == crate::fsrrr::TEMPORAL {
+            let t = |slot: u8, entry: u32| self.table_texture(true, slot, entry).unwrap_or(0);
+            // The shared constants (`t0+129`, b17) and the exposure pair (`t0+22`).
+            let word = |entry: u32, offset: u32| self.table_word(true, 0, entry, offset);
+            let temporal = crate::fsrrr::Temporal {
+                input: t(1, 13),
+                float_out: t(1, 16),
+                packed_out: t(1, 18),
+                packed: word(129, 0x2A0),
+                exposure: word(22, 0).zip(word(22, 4)).map(|(a, b)| [f32::from_bits(a), f32::from_bits(b)]),
+            };
+            if crate::fsrrr::after_temporal(list, &temporal) {
                 self.after_foreign(list);
             }
         }

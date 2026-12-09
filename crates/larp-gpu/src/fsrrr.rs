@@ -376,70 +376,27 @@ pub(crate) fn reset_vectors() {
 // The title's own temporal pass on the reflections
 
 /// The title's image base, for the build whose reflection settings are known (0: another build).
-static TITLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// The title's reflection temporal pass, after ours
+//
+// `TemporalResolve2_Opaque_FrameStatistics` (71883e40620a567a; read from its RDNA2 code) takes
+// the texture our composite wrote (`t1+13`) and, each frame:
+// - takes as "current" a 3x3 bilateral mean of it (weights 1/(1+5d^2) on a geometry feature),
+// - reprojects its history (`t1+8`), clamps it to that mean +- k standard deviations
+//   (k = lerp(cb+0x88, cb+0x8C, ...), 1 with the title's tuning) and blends it in by the pixel's
+//   sample count (3 bits, capped by cb+0x80), never below a fixed 0.25 (`v_max_f32 v, 0.25, v`),
+// - works on `c * e0 / (1 + k * luma(c * e0))` (Reinhard, k = cb+0x90 times the exposure
+//   texture) and writes `x / (1 - k * luma(x)) * e1` (e0, e1: dwords 0 and 1 of the constants
+//   at `t0+22`) to `t1+16` (floats) or, when cb+0x2A0 is not 0, to `t1+18` (R32_UINT, packed as
+//   R9G9B9E5), with its sample count and flags to `t1+17`.
+// With the denoiser's own history in front of it, that 3x3 mean and the 0.25 floor blur and lag
+// the reflections in motion. No setting turns them off for this pass alone: the globals the title
+// fills these constants from (0x6B4DF00..58) and its history flag (cb+0x274) are read by a dozen
+// other passes (water, alpha, the ray pre-passes, the upscale and shadow passes). So
+// [`after_temporal`] writes, after it, the composite's own value through the same encoding (the
+// Reinhard curve cancels: `c * e0 * e1`) where the denoiser's result was used.
 
-/// The title at `base` is the build of BLAKE3 `blake3_hex`. Call before the title runs.
-pub fn set_title(blake3_hex: &str, base: usize) {
-    if blake3_hex.starts_with("b99f876b74d4a77f") {
-        TITLE.store(base, Relaxed);
-    }
-}
-
-/// `.data` of build b99f876b (sov87/larp-rt-ultra `docs/IMPLEMENTATION_GUIDE.md`, its DLSS-RR
-/// pass-through column): the title's stochastic-reflection temporal pass, read every frame. With
-/// the denoiser's own history in front of it, the title's history (up to 8 frames, a 5% least
-/// blend) lags the reflections behind any motion: one sample, a ramp of one frame, 40% least.
-/// Each with its stock value, which must be there (or ours) before anything is written.
-const TEMPORAL: [(usize, u32, u32); 6] = [
-    (0x06B4_DF18, 2, 1),                                 // sample cap (i32)
-    (0x06B4_DF1C, 2, 1),                                 // sample cap, second (i32)
-    (0x06B4_DF48, 0x4100_0000, 0x3F80_0000),             // ramp, frames (8.0 -> 1.0)
-    (0x06B4_DF40, 0x3D4C_CCCD, 0x3ECC_CCCD),             // least blend (0.05 -> 0.40)
-    (0x06B4_DF00, 0x3CCC_CCCD, 0x3E19_999A),             // blend bounds (0.025 -> 0.15)
-    (0x06B4_DF04, 0x3D4C_CCCD, 0x3E99_999A),             // (0.05 -> 0.30)
-];
-
-/// Sets the title's reflection temporal pass for the denoiser (`LARP_FSR_RR_TEMPORAL=0`: left
-/// as it is). The title rewrites the caps when its reflection settings reset: set every frame.
-fn temporal_for_denoiser() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| flag("LARP_FSR_RR_TEMPORAL").unwrap_or(true)) {
-        return;
-    }
-    let base = TITLE.load(Relaxed);
-    if base == 0 {
-        return;
-    }
-    static REFUSED: AtomicBool = AtomicBool::new(false);
-    if REFUSED.load(Relaxed) {
-        return;
-    }
-    // SAFETY: writable `.data` of the verified build's mapped image, read by the title every
-    // frame; four-byte aligned words. All are read before any is written: either every one is
-    // the stock value (or ours) and all are set, or none is touched.
-    unsafe {
-        let now: Vec<u32> = TEMPORAL.iter().map(|&(rva, ..)| ((base + rva) as *const u32).read_volatile()).collect();
-        if TEMPORAL.iter().zip(&now).any(|(&(_, stock, ours), &v)| v != stock && v != ours) {
-            REFUSED.store(true, Relaxed);
-            let found: Vec<String> = TEMPORAL
-                .iter()
-                .zip(&now)
-                .map(|(&(rva, stock, _), &v)| format!("{rva:#x}={v:#x} ({}; stock {})", f32::from_bits(v), f32::from_bits(stock)))
-                .collect();
-            tracing::warn!("FSR Ray Regeneration: the title's reflection temporal settings are not all stock; none changed: {}", found.join(", "));
-            return;
-        }
-        for (&(rva, _, ours), &v) in TEMPORAL.iter().zip(&now) {
-            if v != ours {
-                ((base + rva) as *mut u32).write_volatile(ours);
-            }
-        }
-    }
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Relaxed) {
-        tracing::info!("FSR Ray Regeneration: the title's reflection temporal pass set to one frame (LARP_FSR_RR_TEMPORAL=0: as it was)");
-    }
-}
+/// The title's reflection temporal pass after the spatial filters.
+pub(crate) const TEMPORAL: &str = "71883e40620a567a";
 
 // ---------------------------------------------------------------------------------------------
 // The camera
@@ -772,6 +729,72 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// After the title's temporal pass ([`TEMPORAL`]): where the composite used the denoiser's result
+/// (the same roughness weight), its value in place of the pass's, encoded as the pass writes it.
+/// `PACKED` 1: the R32_UINT target, packed by the title's own R9G9B9E5 encoder.
+const BYPASS: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=1))"
+cbuffer Constants : register(b0) {
+    uint width;
+    uint height;
+    float rough_from;
+    float rough_to;
+    uint split_x;
+    float scale;
+    uint pad0;
+    uint pad1;
+};
+Texture2D<float4> g_normals : register(t0);
+Texture2D<float4> composed : register(t1);
+#if PACKED
+RWTexture2D<uint> output : register(u0);
+
+float3 decode(uint p) {
+    float e = exp2(float(int(p >> 27) - 24));
+    return float3(p & 0x1ffu, (p >> 9) & 0x1ffu, (p >> 18) & 0x1ffu) * e;
+}
+
+// The title's encoder (TemporalResolve2's tail), operation for operation.
+uint encode(float3 c) {
+    float3 v = clamp(c, 0.0, asfloat(0x477f8000u));
+    float m = max(max(asfloat(0x37800000u), v.r), max(v.g, v.b));
+    uint e = (asuint(m) + 0x07804000u) & 0x7f800000u;
+    float ef = asfloat(e);
+    uint r = asuint(ef + v.r);
+    uint g = asuint(ef + v.g);
+    uint b = asuint(ef + v.b);
+    return (b << 18) | ((e << 4) + 0x10000000u) | (g << 9) | (r & 0x1ffu);
+}
+#else
+RWTexture2D<float4> output : register(u0);
+#endif
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height || id.x < split_x) {
+        return;
+    }
+    float rough = saturate(1.0 - g_normals[id.xy].r);
+    float w = 1.0 - smoothstep(rough_from, rough_to, rough);
+    if (w <= 0.0) {
+        return;
+    }
+    float3 c = composed[id.xy].rgb * scale;
+    if (!all(isfinite(c))) {
+        return;
+    }
+    c = max(c, 0.0);
+#if PACKED
+    float3 title = decode(output[id.xy]);
+    output[id.xy] = encode(w >= 1.0 ? c : lerp(title, c, w));
+#else
+    float3 title = output[id.xy].rgb;
+    output[id.xy] = float4(w >= 1.0 ? c : lerp(title, c, w), 0.0);
+#endif
+}
+"#;
+
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -806,6 +829,18 @@ fn compile_pass(source: &str) -> windows::core::Result<Vec<u8>> {
 fn passes(device: &ID3D12Device) -> Result<&'static (Made, Made), String> {
     static MADE: OnceLock<Result<(Made, Made), String>> = OnceLock::new();
     MADE.get_or_init(|| Ok((make(device, GUIDE)?, make(device, COMPOSE)?))).as_ref().map_err(Clone::clone)
+}
+
+fn bypass_source(packed: bool) -> String {
+    format!("#define PACKED {}\n{BYPASS}", u32::from(packed))
+}
+
+/// The bypass, for the float target and for the packed one.
+fn bypass_passes(device: &ID3D12Device) -> Result<&'static (Made, Made), String> {
+    static MADE: OnceLock<Result<(Made, Made), String>> = OnceLock::new();
+    MADE.get_or_init(|| Ok((make(device, &bypass_source(false))?, make(device, &bypass_source(true))?)))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Our textures, at the reflections' size: the denoiser's signal, linear depth, motion vectors,
@@ -929,9 +964,14 @@ fn srv_as(device: &ID3D12Device, resource: &ID3D12Resource, format: DXGI_FORMAT,
 }
 
 fn uav(device: &ID3D12Device, resource: &ID3D12Resource, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // SAFETY: a live resource.
+    let format = readable(unsafe { resource.GetDesc() }.Format);
+    uav_as(device, resource, format, at);
+}
+
+fn uav_as(device: &ID3D12Device, resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     // SAFETY: a live resource that allows unordered access and a slot of our heap.
     unsafe {
-        let format = readable(resource.GetDesc().Format);
         device.CreateUnorderedAccessView(
             resource,
             None,
@@ -956,7 +996,7 @@ fn uav_barrier(list: &HostList) {
 }
 
 /// Descriptor heaps of ours, used in turn (one per denoised frame).
-const HEAPS: usize = 16;
+const HEAPS: usize = 32;
 const HEAP_SLOTS: u32 = 18;
 
 struct Heaps {
@@ -1222,7 +1262,6 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     }
     let ctx = context.as_mut().expect("made above");
 
-    temporal_for_denoiser();
     crate::cardzones::own(list, "layer: FSR Ray Regeneration");
     // The title's filter wrote what we read and overwrite.
     uav_barrier(list);
@@ -1392,9 +1431,182 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     uav_barrier(list);
     #[cfg(feature = "diagnostics")]
     crate::passrec::fsrrr(list, "after-composite", String::new(), &[("rr-composite", output, 0x8, false), ("title-normals", normals, 0x40, false), ("title-f0", specular, 0x40, false)]);
+    *COMPOSED.lock().unwrap_or_else(|e| e.into_inner()) = (view_mode() == 0).then_some(Composed {
+        output: inputs.output,
+        normals: inputs.normals,
+        presented,
+        size: [size[0] * 2, size[1] * 2],
+        // (In full-size pixels already, as the composite takes it.)
+        split,
+    });
     let n = DENOISED.fetch_add(1, Relaxed) + 1;
     if n == 1 {
         tracing::info!(?size, ?motion_to_uv, linear_depth_before = depth_was.is_some(), "FSR Ray Regeneration: first frame denoised");
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
+// Past the title's temporal pass
+
+/// This frame's composite, for [`after_temporal`].
+#[derive(Clone, Copy)]
+struct Composed {
+    /// The title's texture it wrote (`t1+9` at the spatial filter).
+    output: usize,
+    normals: usize,
+    presented: u64,
+    size: [u32; 2],
+    split: u32,
+}
+
+static COMPOSED: Mutex<Option<Composed>> = Mutex::new(None);
+
+/// `LARP_FSR_RR_BYPASS_TR` (default on; 0: the title's temporal pass as it is).
+fn bypass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag("LARP_FSR_RR_BYPASS_TR").unwrap_or(true);
+        tracing::info!(on, "FSR Ray Regeneration: the title's reflection temporal pass bypassed where denoised (LARP_FSR_RR_BYPASS_TR)");
+        on
+    })
+}
+
+fn skip_bypass(why: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != why {
+        tracing::warn!("FSR Ray Regeneration: the title's temporal pass left as it is this frame: {why}");
+        why.clone_into(&mut last);
+    }
+}
+
+/// The title's textures and constants at its temporal pass ([`TEMPORAL`]).
+pub(crate) struct Temporal {
+    /// What it reads as the current frame (`t1+13`): our composite's texture.
+    pub input: usize,
+    /// Its float result (`t1+16`) and its packed one (`t1+18`).
+    pub float_out: usize,
+    pub packed_out: usize,
+    /// cb+0x2A0 (0: the float result is written).
+    pub packed: Option<u32>,
+    /// Dwords 0 and 1 of the constants at `t0+22`: the exposure the current frame is taken in by
+    /// and the one its result is written out with.
+    pub exposure: Option<[f32; 2]>,
+}
+
+/// After the title's temporal pass: the composite's value in place of its result where the
+/// denoiser's was used (`LARP_FSR_RR_BYPASS_TR=0`: left as it is).
+pub(crate) fn after_temporal(list: &HostList, t: &Temporal) -> bool {
+    if !bypass() {
+        return false;
+    }
+    let presented = crate::queue::presented();
+    let Some(c) = *COMPOSED.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    if c.presented != presented {
+        return false;
+    }
+    if t.input != c.output {
+        skip_bypass(&format!("it reads {:#x}, not the composite's {:#x}", t.input, c.output));
+        return false;
+    }
+    let (Some(packed), Some(exposure)) = (t.packed, t.exposure) else {
+        skip_bypass(&format!("its constants were not readable (cb+0x2A0 {:?}, exposure {:?})", t.packed, t.exposure));
+        return false;
+    };
+    let packed = packed != 0;
+    let scale = exposure[0] * exposure[1];
+    if !scale.is_finite() || scale <= 0.0 {
+        skip_bypass(&format!("its exposure is {exposure:?}"));
+        return false;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    let device = &host.device;
+    let as_this = |r: usize| r as This;
+    let out_id = if packed { t.packed_out } else { t.float_out };
+    let (Some(output), Some(composed), Some(normals)) = (
+        (out_id != 0).then(|| crate::dlss::output_resource(list, as_this(out_id))).flatten(),
+        crate::dlss::input_resource(list, as_this(c.output)),
+        crate::dlss::input_resource(list, as_this(c.normals)),
+    ) else {
+        skip_bypass(&format!("a texture has no host copy (packed {packed}, result {out_id:#x})"));
+        return false;
+    };
+    // SAFETY: a live resource.
+    let od = unsafe { output.GetDesc() };
+    let format = readable(od.Format);
+    let format_ok = if packed {
+        matches!(od.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
+    } else {
+        matches!(format, DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT)
+    };
+    if !format_ok || od.Width != u64::from(c.size[0]) || od.Height != c.size[1] {
+        skip_bypass(&format!(
+            "its result is {}x{} {:?} (packed {packed}), the composite {}x{}",
+            od.Width, od.Height, od.Format, c.size[0], c.size[1]
+        ));
+        return false;
+    }
+    let passes = match bypass_passes(device) {
+        Ok(p) => p,
+        Err(why) => {
+            skip_bypass(&format!("our pass: {why}"));
+            return false;
+        }
+    };
+    let made = if packed { &passes.1 } else { &passes.0 };
+    let heap = match next_heap(device) {
+        Ok(h) => h,
+        Err(e) => {
+            skip_bypass(&format!("a descriptor heap: {e}"));
+            return false;
+        }
+    };
+    // SAFETY: our heap.
+    let (cpu, gpu, step) = unsafe {
+        (
+            heap.GetCPUDescriptorHandleForHeapStart(),
+            heap.GetGPUDescriptorHandleForHeapStart(),
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+        )
+    };
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
+    srv(device, &normals, at(0));
+    srv(device, &composed, at(1));
+    if packed {
+        uav_as(device, &output, DXGI_FORMAT_R32_UINT, at(2));
+    } else {
+        uav(device, &output, at(2));
+    }
+    list.keep(&heap);
+    #[cfg(feature = "diagnostics")]
+    crate::passrec::fsrrr(list, "before-bypass", format!("packed {packed} exposure {exposure:?}"), &[("title-temporal", &output, 0x8, false)]);
+    crate::cardzones::own(list, "layer: FSR Ray Regeneration bypass");
+    uav_barrier(list);
+    let cut = rough_cutoffs();
+    let bits = f32::to_bits;
+    let constants: [u32; 8] = [c.size[0], c.size[1], bits(cut[0]), bits(cut[1]), c.split, bits(scale), 0, 0];
+    // SAFETY: an open list, our heap, root signature and pipeline.
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.list.SetComputeRootSignature(&made.root);
+        list.list.SetPipelineState(&made.pso);
+        list.list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, gpu);
+        list.list.Dispatch(c.size[0].div_ceil(8), c.size[1].div_ceil(8), 1);
+    }
+    uav_barrier(list);
+    #[cfg(feature = "diagnostics")]
+    crate::passrec::fsrrr(list, "after-bypass", String::new(), &[("rr-bypassed", &output, 0x8, false)]);
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    static LAST_EXPOSURE: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+    if !FIRST.swap(true, Relaxed) {
+        tracing::info!(packed, ?exposure, format = ?od.Format, "FSR Ray Regeneration: first frame past the title's temporal pass");
+    }
+    let mut last = LAST_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != exposure {
+        tracing::debug!(?exposure, "FSR Ray Regeneration: the temporal pass's exposure");
+        *last = exposure;
     }
     true
 }
@@ -1404,10 +1616,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_guide_and_composite_compile() {
-        for (name, source) in [("guide", GUIDE), ("composite", COMPOSE)] {
-            let code = compile_pass(source);
+    fn our_passes_compile() {
+        for (name, source) in
+            [("guide", GUIDE.to_owned()), ("composite", COMPOSE.to_owned()), ("bypass", bypass_source(false)), ("bypass packed", bypass_source(true))]
+        {
+            let code = compile_pass(&source);
             assert!(code.as_ref().is_ok_and(|c| !c.is_empty()), "{name}: {code:?}");
+        }
+    }
+
+    /// The bypass's packing is the title's: R9G9B9E5 as DXGI reads it.
+    #[test]
+    fn the_titles_packing_is_r9g9b9e5() {
+        fn encode(c: [f32; 3]) -> u32 {
+            let v = c.map(|x| x.clamp(0.0, f32::from_bits(0x477f_8000)));
+            let m = f32::from_bits(0x3780_0000).max(v[0]).max(v[1]).max(v[2]);
+            let e = (m.to_bits().wrapping_add(0x0780_4000)) & 0x7f80_0000;
+            let ef = f32::from_bits(e);
+            let [r, g, b] = v.map(|x| (ef + x).to_bits());
+            (b << 18) | ((e << 4).wrapping_add(0x1000_0000)) | (g << 9) | (r & 0x1ff)
+        }
+        fn decode(p: u32) -> [f32; 3] {
+            let e = 2f32.powi((p >> 27) as i32 - 24);
+            [(p & 0x1ff) as f32 * e, ((p >> 9) & 0x1ff) as f32 * e, ((p >> 18) & 0x1ff) as f32 * e]
+        }
+        for c in [[1.0, 0.5, 0.25], [0.003, 0.02, 0.0], [12.5, 300.0, 7.0], [0.7, 0.7, 0.7]] {
+            let d = decode(encode(c));
+            let m = c.iter().copied().fold(0.0, f32::max);
+            for i in 0..3 {
+                assert!((d[i] - c[i]).abs() <= m / 256.0, "{c:?} -> {d:?}");
+            }
         }
     }
 
