@@ -233,8 +233,13 @@ pub(crate) fn note_depth(resource: usize) {
 pub(crate) struct Inputs {
     /// Noisy reflection radiance, half size (`t1+8`).
     pub noisy: usize,
-    /// Hit distances from SSR and the ray-traced fallback, half size (`t1+2`, X channel).
+    /// Hit distances from SSR and the ray-traced fallback, half size (`t1+2`: X the distance, Y
+    /// the sample's pdf; [`hit_source`]).
     pub hit: usize,
+    /// Each ray's packed word (`t1+4`, R32_UINT): bits 0-23 its octahedral direction, 24 and 25
+    /// the full-size pixel of the 2x2 it was traced from (x, y), 26-31 flags; all ones where no
+    /// ray was traced.
+    pub rays: usize,
     /// The R32_FLOAT buffer beside it (`t1+7`), for `LARP_FSR_RR_HIT=surface`.
     pub hit_surface: usize,
     /// The filters' full-size result (`t1+9`).
@@ -310,19 +315,34 @@ fn inf_hit() -> f32 {
     })
 }
 
-/// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 0 the Y channel of the title's
-/// per-ray buffer (`t1+2`, default, `ray`: infinite where the ray missed, 0 where none was
-/// traced; the denoiser's virtual hit positions were noise with the X channel), 3 its X channel
-/// (`x`), 1 the reflecting surface's buffer (`t1+7`, `surface`), 2 every traced sample as a hit
-/// at infinity (`far`).
+/// Where the ray hit distance comes from (`LARP_FSR_RR_HIT`): 3 the X channel of the title's
+/// per-ray buffer (`t1+2`, default, `x`), 0 its Y channel (`y`, the old default), 1 the
+/// reflecting surface's buffer (`t1+7`, `surface`), 2 every traced sample as a hit at infinity
+/// (`far`).
+///
+/// From the title's code (`CS_RayPrePass_Opaque_SSR` 7168dd781ca7efb9, the BVH fallback
+/// 6d7fe7745ab9c6d8 and `SpatialFilter` ff6fdf23ce0b9048, read in their console listings): the
+/// screen-space trace stores (distance, pdf, 0, 0) to this texture (its u32, 0x2fa4): X the
+/// distance from the surface along the sampled ray to the hit, -1 a miss; Y the sample's pdf
+/// (the GGX lobe's, 1/2pi on the uniform path, capped by cb+0x1ec: infinite in FP16 on glossy
+/// paint). The BVH fallback keeps Y-W and stores X again for the rays it traces (its start
+/// offset plus the committed t, -1 a miss; 0xb3a0). The title's own filter reads X alone: below
+/// 0 a hit at 10000, and the hit position the surface plus X along the reflected ray.
 fn hit_source() -> u32 {
     static S: OnceLock<u32> = OnceLock::new();
     *S.get_or_init(|| match std::env::var("LARP_FSR_RR_HIT").ok().as_deref().map(str::trim) {
         Some("surface") => 1,
         Some("far") => 2,
-        Some("x") => 3,
-        _ => 0,
+        Some("y") | Some("ray") => 0,
+        _ => 3,
     })
+}
+
+/// Whether the guide reads each ray's full-size pixel from the title's ray words (`t1+4`;
+/// `LARP_FSR_RR_SUBPIXEL=0`: off, the 2x2's top left as before).
+fn subpixel() -> bool {
+    static S: OnceLock<bool> = OnceLock::new();
+    *S.get_or_init(|| flag("LARP_FSR_RR_SUBPIXEL").unwrap_or(true))
 }
 
 /// The frame's jitter in render pixels, as the title last asked FSR for it (f32 bits), and the
@@ -499,7 +519,7 @@ float3 oct24(float3 gba) {
 "#;
 
 const GUIDE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=8), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -522,6 +542,7 @@ Texture2D<float> depth_was : register(t3);
 Texture2D<float2> motion : register(t4);
 Texture2D<float4> g_normals : register(t5);
 Texture2D<float4> g_specular : register(t6);
+Texture2D<uint> rays : register(t7);
 RWTexture2D<float4> o_signal : register(u0);
 RWTexture2D<float> o_depth : register(u1);
 RWTexture2D<float4> o_motion : register(u2);
@@ -557,7 +578,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     uint2 full_size = uint2(width, height) * 2;
-    uint2 full = min(id.xy * 2, full_size - 1);
+    // The full-size pixel the title traced this ray from (its packed word's bits 24 and 25; the
+    // title's filter places the hit from that pixel too); all ones: no ray traced here.
+    uint word = rays[id.xy];
+    bool traced = word != 0xffffffffu;
+    uint2 sub = traced && (flags & 8u) != 0u ? uint2((word >> 24) & 1u, (word >> 25) & 1u) : uint2(0, 0);
+    uint2 full = min(id.xy * 2 + sub, full_size - 1);
 
     float3 c = noisy[id.xy];
     c = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
@@ -575,7 +601,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             // in this channel. `inf_hit` (LARP_FSR_RR_INF_HIT): above 0 a distance for them,
             // below 0 the reflecting surface's own distance; 0 the denoiser's infinity.
             if (inf_hit != 0.0) {
-                float d = inf_hit > 0.0 ? inf_hit : abs(depth_now[min(id.xy * 2, uint2(width, height) * 2 - 1)]) * -inf_hit;
+                float d = inf_hit > 0.0 ? inf_hit : abs(depth_now[full]) * -inf_hit;
                 a = isfinite(d) && d > 0.0 ? min(d, 65504.0) : 65504.0;
             } else {
                 a = 65504.0;
@@ -583,7 +609,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else if (isfinite(h) && h > 0.0) {
             a = (flags & 2u) != 0u ? 65504.0 : min(h * hit_scale, 65504.0);
         }
-    } else {
+    } else if (traced || (flags & 8u) == 0u) {
+        // The X channel: the distance along the sampled ray; -1 a miss (the environment filled
+        // in: a hit at infinity).
         float h = hit[id.xy].x;
         if (isfinite(h) && h > 0.0) {
             a = (flags & 2u) != 0u ? 65504.0 : h;
@@ -859,9 +887,34 @@ fn readable(format: DXGI_FORMAT) -> DXGI_FORMAT {
 }
 
 fn srv(device: &ID3D12Device, resource: &ID3D12Resource, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // SAFETY: a live resource.
+    let format = readable(unsafe { resource.GetDesc() }.Format);
+    srv_as(device, resource, format, at);
+}
+
+/// The rays' words as R32_UINT, or (none: flag 8 off, never read) a null view.
+fn srv_rays(device: &ID3D12Device, rays: Option<&ID3D12Resource>, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    match rays {
+        Some(r) => srv_as(device, r, DXGI_FORMAT_R32_UINT, at),
+        // SAFETY: a null view in a slot of our heap.
+        None => unsafe {
+            device.CreateShaderResourceView(
+                None,
+                Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+                }),
+                at,
+            )
+        },
+    }
+}
+
+fn srv_as(device: &ID3D12Device, resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     // SAFETY: a live resource and a slot of our heap.
     unsafe {
-        let format = readable(resource.GetDesc().Format);
         device.CreateShaderResourceView(
             resource,
             Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -904,7 +957,7 @@ fn uav_barrier(list: &HostList) {
 
 /// Descriptor heaps of ours, used in turn (one per denoised frame).
 const HEAPS: usize = 16;
-const HEAP_SLOTS: u32 = 17;
+const HEAP_SLOTS: u32 = 18;
 
 struct Heaps {
     heaps: Vec<ID3D12DescriptorHeap>,
@@ -1053,7 +1106,7 @@ fn tune(api: &ffx::Api, handle: ffx::Context) {
             None => format!("{name} {default}"),
         });
     }
-    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), upscale = ?upscale(), inf_hit = inf_hit(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
+    tracing::info!(rough_scale = rough_scale(), hit_scale = hit_scale(), upscale = ?upscale(), inf_hit = inf_hit(), hit = hit_source(), subpixel = subpixel(), sharp, "FSR Ray Regeneration: settings: {}", lines.join(", "));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1082,6 +1135,12 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         return false;
     };
     let depth_was = (depths[1] != 0).then(|| look(depths[1], false)).flatten();
+    // The rays' words (`LARP_FSR_RR_SUBPIXEL=0`: not read, every ray from its 2x2's top left).
+    let rays = (subpixel() && inputs.rays != 0).then(|| look(inputs.rays, false)).flatten().filter(|r| {
+        // SAFETY: a live resource.
+        let d = unsafe { r.GetDesc() };
+        matches!(d.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
+    });
     // SAFETY: live resources.
     let (nd, hd, od) = unsafe { (noisy.GetDesc(), hit.GetDesc(), output.GetDesc()) };
     let size = [nd.Width as u32, nd.Height];
@@ -1168,7 +1227,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     // The title's filter wrote what we read and overwrite.
     uav_barrier(list);
 
-    // Our heap: the guide's 7 views and 5 targets, the composite's 2 views and 3 targets. One of
+    // Our heap: the guide's 8 views and 5 targets, the composite's 2 views and 3 targets. One of
     // a ring, reused after HEAPS frames (the card has long finished a list that old by then; the
     // list also keeps it alive until its reset).
     let heap = match next_heap(device) {
@@ -1192,13 +1251,15 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
     for (i, r) in [noisy, hit, depth, depth_was.unwrap_or(depth), motion, normals, specular].into_iter().enumerate() {
         srv(device, r, at(i));
     }
+    // The rays' words, or (none) the hit texture again, unread with flag 8 off.
+    srv_rays(device, rays, at(7));
     for (i, r) in [signal, lin, mvs, nrm, spc].into_iter().enumerate() {
-        uav(device, r, at(7 + i));
+        uav(device, r, at(8 + i));
     }
-    srv(device, normals, at(12));
-    srv(device, depth, at(13));
+    srv(device, normals, at(13));
+    srv(device, depth, at(14));
     for (i, r) in [denoised, signal, output].into_iter().enumerate() {
-        uav(device, r, at(14 + i));
+        uav(device, r, at(15 + i));
     }
     list.keep(&heap);
     for r in &ours {
@@ -1223,7 +1284,10 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         bits(cam.back[0]),
         bits(cam.back[1]),
         bits(cam.back[2]),
-        u32::from(depth_was.is_some()) | (u32::from(hit_source() == 2) << 1) | (u32::from(hit_source() == 0) << 2),
+        u32::from(depth_was.is_some())
+            | (u32::from(hit_source() == 2) << 1)
+            | (u32::from(hit_source() == 0) << 2)
+            | (u32::from(rays.is_some()) << 3),
         bits(cut[1]),
         bits(rough_scale()),
         bits(hit_scale()),
@@ -1306,6 +1370,9 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         if let Some(t) = debug.as_ref() {
             inputs.push(("rr-debug", t, 0x8, true));
         }
+        if let Some(r) = rays {
+            inputs.push(("title-rays", r, 0x40, false));
+        }
         crate::passrec::fsrrr(list, "before-composite", what, &inputs);
     }
 
@@ -1319,7 +1386,7 @@ pub(crate) fn after_spatial(list: &HostList, inputs: &Inputs) -> bool {
         list.list.SetComputeRootSignature(&passes.1.root);
         list.list.SetPipelineState(&passes.1.pso);
         list.list.SetComputeRoot32BitConstants(0, 8, compose.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, gpu_at(12));
+        list.list.SetComputeRootDescriptorTable(1, gpu_at(13));
         list.list.Dispatch((size[0] * 2).div_ceil(8), (size[1] * 2).div_ceil(8), 1);
     }
     uav_barrier(list);

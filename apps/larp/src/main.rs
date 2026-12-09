@@ -116,6 +116,9 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Only the containers whose runtime hash starts with this (repeatable).
+        #[arg(long)]
+        hash: Vec<String>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -282,7 +285,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            hash,
+        } => shader::run(paths, verbose || disasm, disasm, hash),
         Command::Translate {
             paths,
             validate,

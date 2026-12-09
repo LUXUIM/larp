@@ -7414,6 +7414,7 @@ impl State {
             let inputs = crate::fsrrr::Inputs {
                 noisy: t(1, 8),
                 hit: t(1, 2),
+                rays: t(1, 4),
                 hit_surface: t(1, 7),
                 output: t(1, 9),
                 normals: t(0, 115),

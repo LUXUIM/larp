@@ -74,7 +74,10 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+/// `hashes`: only the containers whose runtime hash (the first 16 hex digits of the blake3 of
+/// the container's bytes, as the logs and `shaders/replace` name them) starts with one of these.
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, hashes: Vec<String>) -> Result<()> {
+    let hashes: Vec<String> = hashes.iter().map(|h| h.trim().trim_start_matches("0x").to_ascii_lowercase()).collect();
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     for root in &paths {
@@ -102,6 +105,10 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
+                let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                if !hashes.is_empty() && !hashes.iter().any(|h| hash.starts_with(h.as_str())) {
+                    continue;
+                }
                 found_here += 1;
                 t.containers += 1;
                 let dxil = container.part(FourCC::DXIL);
@@ -178,7 +185,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
                 if verbose {
-                    println!("{}{}: {line}", path.display(), source.label());
+                    println!("{}{} {hash}: {line}", path.display(), source.label());
                     for l in &listing {
                         println!("{l}");
                     }
