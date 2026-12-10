@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -465,6 +465,12 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 /// range takes the span of its bytes now (memory for its chunks that have none): where no heap
 /// memory can be had it is refused as with no room.
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+    // (`LARP_RT_STRUCT_CACHE=1`: without room, what the cache keeps goes first, and the ask
+    // is made again)
+    allocate_once(len, triangles, array).or_else(|| cache::relieve().then(|| allocate_once(len, triangles, array)).flatten())
+}
+
+fn allocate_once(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
     let len = len.max(16).next_multiple_of(16);
     let (taken, sparse) = {
         let mut p = ranges();
@@ -1482,15 +1488,26 @@ struct Lease {
     resource: ID3D12Resource,
     /// The range's card address.
     gpu: u64,
+    /// Kept by `LARP_RT_STRUCT_CACHE=1` ([`cache`]): other names may map it, so nothing is
+    /// built into it again in place.
+    cached: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
+// SAFETY: as above; the flag is atomic.
+unsafe impl Sync for Lease {}
 
 impl Lease {
+    /// [`Lease::take_once`]; without a buffer, what `LARP_RT_STRUCT_CACHE=1` keeps goes first
+    /// and the ask is made again.
+    fn take(size: u64) -> Option<Lease> {
+        Lease::take_once(size).or_else(|| cache::relieve().then(|| Lease::take_once(size)).flatten())
+    }
+
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
-    fn take(size: u64) -> Option<Lease> {
+    fn take_once(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
         if len <= SLAB_OWN {
             let mut s = slabs();
@@ -1506,7 +1523,7 @@ impl Lease {
                 let (resource, gpu) = (b.resource.clone(), b.gpu + at);
                 s.leases += 1;
                 s.leased += len;
-                return Some(Lease { slab: id, at, len, resource, gpu });
+                return Some(Lease { slab: id, at, len, resource, gpu, cached: AtomicBool::new(false) });
             }
         }
         // Allocate a new slab buffer outside `SLABS` so other threads can still lease/free.
@@ -1524,7 +1541,7 @@ impl Lease {
         C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
         s.leases += 1;
         s.leased += len;
-        Some(Lease { slab: id, at, len, resource, gpu: gpu + at })
+        Some(Lease { slab: id, at, len, resource, gpu: gpu + at, cached: AtomicBool::new(false) })
     }
 }
 
@@ -2528,7 +2545,18 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    // `LARP_RT_STRUCT_CACHE` ([`cache`]): each description's key; a kept structure maps at
+    // its name with no build (`1`); the others are kept once recorded.
+    let caching = cache::mode() != cache::OFF;
+    let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     for (i, d, dest) in dests {
+        let key = if caching { cache::key(d) } else { None };
+        if let Some(k) = &key
+            && let Some(hit) = cache::look(k)
+        {
+            reuse(dest, hit);
+            continue;
+        }
         let hdr = if have_bulk {
             let chunk = &bulk[i as usize * 48..(i as usize + 1) * 48];
             let h: &[u8; 24] = chunk[8..32].try_into().unwrap();
@@ -2543,11 +2571,45 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
+            if let Some(k) = key {
+                keyed.push((dest, k, job.info.ResultDataMaxSizeInBytes));
+            }
             jobs.push(job);
         }
     }
     put_buf(bulk);
-    record(list, jobs, true);
+    record_then(list, jobs, true, move |t| {
+        for (dest, k, bytes) in keyed {
+            cache::built(t, dest, k, bytes);
+        }
+    });
+}
+
+/// `LARP_RT_STRUCT_CACHE=1`: the structure a rehydrate at `dest` would build, kept from an
+/// earlier build of the same inputs ([`cache::look`]), is mapped there: the same range of its
+/// slab, positions copy and compacted size; no card work.
+fn reuse(dest: u64, hit: cache::Hit) {
+    let cache::Hit { lease, range, compacted, compactable } = hit;
+    let mut m = map();
+    let m = m.get_or_insert_with(BTreeMap::new);
+    put(
+        m,
+        dest,
+        Structure {
+            resource: lease.resource.clone(),
+            gpu: lease.gpu,
+            size: lease.len,
+            lease: Some(lease),
+            span: None,
+            top: false,
+            updatable: false,
+            holds: None,
+            range,
+            compactable,
+            compacted,
+            updated: None,
+        },
+    );
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -3061,6 +3123,9 @@ fn describe_fields(
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// `LARP_RT_STRUCT_CACHE` (rehydrated structures kept by their inputs; from GimzzyLarp).
+mod cache;
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -3375,11 +3440,18 @@ const T_UNREADABLE: usize = 2;
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+    record_then(list, jobs, rehydrate, |_| {});
+}
+
+/// [`record`], then `then` with the title's host list the jobs were recorded on (whose
+/// submission sends their builds).
+fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&HostList)) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
         return;
     }
     let Some(ready) = made() else { return };
+    let mut then = Some(then);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
@@ -3388,6 +3460,9 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
+        }
+        if let Some(then) = then.take() {
+            then(l);
         }
     });
     if done.is_none() {
@@ -3683,7 +3758,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                // (not into a range `LARP_RT_STRUCT_CACHE=1` keeps: other names may map it)
+                None => match mapped.filter(|s| {
+                    s.0 == job.top
+                        && s.2 >= info.ResultDataMaxSizeInBytes
+                        && s.5.as_ref().is_some_and(|l| !l.cached.load(Ordering::Relaxed))
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -5499,6 +5579,7 @@ pub(crate) fn report(frames: f64) {
         );
     }
     positions_report(frames, &delta);
+    cache::log(frames);
     {
         let mut m = MISMATCHED.lock().unwrap_or_else(|e| e.into_inner());
         let said = m.1;
