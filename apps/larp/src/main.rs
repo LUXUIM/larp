@@ -471,7 +471,7 @@ fn run_options(
     strict: bool,
     execute: bool,
     console: Option<Console>,
-    stream_budget: Option<u64>,
+    stream_budget: Option<larp_hle::pager::StreamBudget>,
     card_budget: Option<u64>,
     title_args: usize,
 ) -> String {
@@ -490,8 +490,11 @@ fn run_options(
     if matches!(unimplemented, Unimplemented::Zero) {
         options.push("--unimplemented zero".to_owned());
     }
-    if let Some(mb) = stream_budget {
-        options.push(format!("--stream-budget {mb}"));
+    match stream_budget {
+        Some(larp_hle::pager::StreamBudget::Auto) => options.push("--stream-budget auto".to_owned()),
+        Some(larp_hle::pager::StreamBudget::Title) => options.push("--stream-budget title".to_owned()),
+        Some(larp_hle::pager::StreamBudget::Bytes(bytes)) => options.push(format!("--stream-budget {}", bytes >> 20)),
+        None => {}
     }
     if let Some(mb) = card_budget {
         options.push(format!("--card-budget {mb}"));
@@ -510,7 +513,7 @@ fn run_options_are_said_without_the_titles_path() {
         "--console series-s --execute --card-budget 6144"
     );
     assert_eq!(
-        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+        run_options(Unimplemented::Zero, true, false, None, Some(larp_hle::pager::StreamBudget::Bytes(2500 << 20)), None, 2),
         "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
     );
 }
