@@ -34,6 +34,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod prefetch;
 mod stats;
 mod store;
 
@@ -164,10 +165,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(
-        Object::new("dstorage file", &FILE_VTABLE),
-        File::new(file, id),
-    );
+    let mut state = File::new(file, id);
+    state.name = Some(name.into());
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
 
@@ -310,6 +310,8 @@ struct File {
     /// `file`). One for `Io::Overlapped`, one for each worker for
     /// `Io::Handles` and `Io::Direct`, none for `Io::One`.
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    /// The path as the title opened it (`LARP_DSTORAGE_PREFETCH_MB`'s list).
+    name: Option<Box<str>>,
 }
 
 /// How files are read (`LARP_DSTORAGE_IO`).
@@ -360,6 +362,7 @@ impl File {
             id,
             io,
             others: (0..others).map(|_| OnceLock::new()).collect(),
+            name: None,
         }
     }
 
@@ -1054,11 +1057,12 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    prefetch::start(dir.clone());
     store::open(dir);
 }
 
-/// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
+/// Requests waiting for a worker and running, over every queue (also the
+/// prefetch's wait, `LARP_DSTORAGE_PREFETCH_MB`).
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -2344,6 +2348,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let mut tries = 0;
     loop {
         if done == out.len() {
+            if prefetch::active()
+                && let Some(name) = file.name.as_deref()
+            {
+                prefetch::on_read(name, request.offset, out.len() as u64);
+            }
             break Ok(());
         }
         match file.read_at(&mut out[done..], request.offset + done as u64) {
