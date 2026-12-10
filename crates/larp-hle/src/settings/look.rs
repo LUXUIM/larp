@@ -465,7 +465,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && !held(&s.opts[o]) => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -684,6 +684,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
+            Some(&Item::Opt(o)) if held(&s.opts[o]) => s.menu.note = Some(t("look.held_by_target").to_owned()),
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -934,6 +935,10 @@ fn view(s: &State) -> View {
                             dim: true,
                             pending: false,
                         },
+                        None if held(opt) => {
+                            let value = format!("auto ({}x)", larp_gpu::dlssfg::generated_each() + 1);
+                            Line::Row { label, values: vec![value.clone()], value, control: Control::Choice, dim: true, pending: false }
+                        }
                         None => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
@@ -1087,6 +1092,9 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
+            if held(opt) {
+                notes.push(t("look.held_by_target").to_owned());
+            }
             match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
                 _ => {
@@ -1179,6 +1187,11 @@ fn output_size(s: &State) -> (u32, u32) {
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
 fn upscaler_on(s: &State) -> bool {
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
+}
+
+/// Whether the frame generation target sets the option.
+pub(super) fn held(opt: &super::Opt) -> bool {
+    opt.def.key == "frame_generation" && larp_gpu::dlssfg::target_holds()
 }
 
 /// Whether the option does nothing as the others stand.

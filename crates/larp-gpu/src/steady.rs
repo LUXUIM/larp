@@ -40,11 +40,34 @@ pub(crate) fn rate() -> Option<u32> {
 
 /// For the settings menu: how the rate asked for stands; empty with nothing to say.
 pub fn status() -> String {
-    match (rate(), on()) {
-        (Some(_), false) => "From the next start; not with XeSS, the FSR proxy or Streamline".into(),
-        (None, true) => "Off from the next start".into(),
-        _ => String::new(),
-    }
+    if rate().is_some() != on() || generator_changed() { NEXT_RESTART.into() } else { String::new() }
+}
+
+/// The menu's line for a change that waits.
+pub(super) const NEXT_RESTART: &str = "Effect will apply on the next restart.";
+
+/// The generator asked for (`ASKED_GENERATOR`) as the first swap chain on [`queue`] was made.
+static FIRST_GENERATOR: OnceLock<u32> = OnceLock::new();
+
+/// Another generator is asked for than the pacer started with.
+pub(super) fn generator_changed() -> bool {
+    on() && FIRST_GENERATOR.get().is_some_and(|first| *first != super::ASKED_GENERATOR.load(Relaxed))
+}
+
+/// The pacer chooses how many frames are generated.
+pub fn holds() -> bool {
+    on() && rate().is_some()
+}
+
+/// The frames to generate to each of the title's, while the pacer chooses it.
+pub(super) fn auto_count() -> u32 {
+    rate().map_or(3, count_for)
+}
+
+/// The frames that make `rate` from a title at 30. Never by the title's own
+/// rate: every change of the count starts the generator anew, a hitch.
+fn count_for(rate: u32) -> u32 {
+    rate.div_ceil(30).saturating_sub(1).clamp(1, MOST_GENERATED)
 }
 
 /// The queue pictures are shown on.
@@ -75,6 +98,7 @@ static CHAIN_OURS: AtomicBool = AtomicBool::new(false);
 pub(crate) fn chain_made(ours: bool) {
     CHAIN_OURS.store(ours, Relaxed);
     if let (true, Some(rate)) = (ours, rate()) {
+        FIRST_GENERATOR.get_or_init(|| super::ASKED_GENERATOR.load(Relaxed));
         tracing::info!(rate, "steady pacer: generated frames are shown at a fixed rate, on a queue of their own");
     }
 }
@@ -664,6 +688,13 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_rate_has_one_count() {
+        for (rate, times) in [(60, 2), (90, 3), (120, 4), (144, 5), (150, 5), (160, 6), (180, 6), (240, 6)] {
+            assert_eq!(count_for(rate) + 1, times, "{rate}");
+        }
+    }
 
     /// 2 s of title frames with `interval(i)` between presents, made 5 ms after, 4x, shown at 120:
     /// the content time shown at each tick of the second half.

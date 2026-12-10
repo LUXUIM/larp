@@ -103,7 +103,7 @@ use crate::object::This;
 
 #[path = "steady.rs"]
 pub(crate) mod steady;
-pub use steady::{ask as ask_target, status as target_status};
+pub use steady::{ask as ask_target, holds as target_holds, status as target_status};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -312,6 +312,9 @@ pub fn status() -> String {
     if asked == 0 {
         return String::new();
     }
+    if steady::generator_changed() {
+        return steady::NEXT_RESTART.into();
+    }
     if let Some(said) = crate::slfg::status() {
         return said;
     }
@@ -362,9 +365,9 @@ pub(crate) fn fsr_version_made() -> Option<String> {
     held(&FSR_RUNS).clone()
 }
 
-/// What was asked for.
+/// What was asked for; the steady pacer's choice while it holds.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    if steady::holds() { steady::auto_count() } else { ASKED.load(Relaxed) }
 }
 
 /// The generator asked for, and the count asked for within what it offers.

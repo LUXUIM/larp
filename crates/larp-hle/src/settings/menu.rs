@@ -953,6 +953,8 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + page_count() - 1) % page_count();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % page_count();
+    } else if act & CONFIRM != 0 && !special(o) && super::look::held(&s.opts[o]) {
+        s.menu.note = Some(larp_core::i18n::text("look.held_by_target").to_owned());
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -1700,7 +1702,8 @@ fn show_classic(s: &State) {
             continue;
         }
         let opt = &s.opts[o];
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let held = super::look::held(opt);
+        let label_tone = if held { Tone::Dim } else if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
@@ -1710,6 +1713,10 @@ fn show_classic(s: &State) {
                     larp_core::i18n::text("menu.when.env"),
                     Tone::Fixed,
                 ));
+            }
+            (None, _) if held => {
+                let value = format!("auto ({}x)", larp_gpu::dlssfg::generated_each() + 1);
+                spans.push(span(VALUE_AT, value, Tone::Dim));
             }
             (None, Some(e)) => {
                 spans.push(span(

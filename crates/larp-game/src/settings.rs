@@ -668,7 +668,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_gen_target",
         page: Page::Picture,
         label: "Frame generation target FPS",
-        about: "Shows the generated and real pictures at this fixed rate whatever the game's own frame rate does; pictures over are left out. The game's frame rate times the multiplier must reach it, or pictures repeat. Adds delay. Between two rates at once; on or off from the next start.",
+        about: "Works with ANR only. 120 is recommended. Higher targets may cause repeated frames or artifacts when the game's FPS is low.",
         target: Target::FrameGenTarget,
         choices: &[c("off", 0.0), c("60", 60.0), c("90", 90.0), c("120", 120.0), c("144", 144.0), c("150", 150.0), c("160", 160.0), c("165", 165.0), c("180", 180.0), c("200", 200.0), c("240", 240.0)],
         when: When::Now,
