@@ -1926,8 +1926,12 @@ impl Picks {
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                     self.spans_dirty = true;
+                    // Drop the snapshot now: it holds the copies (upstream #4726).
+                    self.published = None;
                 } else if span.outer() != outer {
                     self.spans_dirty = true;
+                    // Drop the snapshot now: it holds the copies (upstream #4726).
+                    self.published = None;
                 }
                 self.views -= 1;
             }
@@ -1948,6 +1952,8 @@ impl Picks {
         if let Some((shadow, from, to)) = &picked.copy {
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                 self.spans_dirty = true;
+                // Drop the snapshot now: it holds the copies (upstream #4726).
+                self.published = None;
                 Span {
                     shadow: shadow.clone(),
                     min_from: *from,
@@ -1961,6 +1967,8 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             if span.outer() != outer {
                 self.spans_dirty = true;
+                // Drop the snapshot now: it holds the copies (upstream #4726).
+                self.published = None;
             }
             self.views += 1;
         }
