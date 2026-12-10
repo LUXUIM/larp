@@ -166,7 +166,15 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
+///
+/// `LARP_OWNED_SLAB=0` (or `off`): none is placed, every such copy is committed on its own, as before
+/// this module. jaxe (GPL-3.0-or-later) made the shared heaps opt-in after they froze and removed the
+/// GPU on RX 7900 XT/XTX, 9070 XT and 7600 cards right after the world loaded; this switch rules them
+/// out if that is ever seen here.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !on() {
+        return None;
+    }
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -325,4 +333,17 @@ mod tests {
             "placed {placed} committed {committed}"
         );
     }
+}
+
+/// `LARP_OWNED_SLAB`: on unless `0` or `off` (read once).
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_OWNED_SLAB")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("owned copies: each committed on its own, no shared heaps (LARP_OWNED_SLAB=0)");
+        }
+        on
+    })
 }
