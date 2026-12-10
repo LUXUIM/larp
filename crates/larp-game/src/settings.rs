@@ -58,6 +58,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The fixed rate frame generation's pictures are shown at
+    /// (`larp_gpu::dlssfg::ask_target`): 0 off, else pictures a second.
+    FrameGenTarget,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -164,6 +167,7 @@ impl Target {
             Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenTarget => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -209,6 +213,7 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenTarget
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -658,6 +663,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "frame_gen_target",
+        page: Page::Picture,
+        label: "Frame generation target FPS",
+        about: "Shows the generated and real pictures at this fixed rate whatever the game's own frame rate does; pictures over are left out. The game's frame rate times the multiplier must reach it, or pictures repeat. Adds delay. Between two rates at once; on or off from the next start.",
+        target: Target::FrameGenTarget,
+        choices: &[c("off", 0.0), c("60", 60.0), c("90", 90.0), c("120", 120.0), c("144", 144.0), c("150", 150.0), c("160", 160.0), c("165", 165.0), c("180", 180.0), c("200", 200.0), c("240", 240.0)],
+        when: When::Now,
+        env: Some("LARP_FG_STEADY"),
     },
     Setting {
         key: "reflex",

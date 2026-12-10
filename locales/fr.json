@@ -358,6 +358,8 @@
         "setting.first_person_fov.label": "FOV à la première personne",
         "setting.first_person_vehicle_fov.about": "Champ de vision horizontal à la première personne en véhicule (équivalent 16:9, de 70 à 120 par pas de 5, ou valeur du jeu). Par défaut, suit le FOV à la première personne. Version du jeu 1.0.2.1 uniquement.",
         "setting.first_person_vehicle_fov.label": "FOV véhicule (1P)",
+        "setting.frame_gen_target.about": "Affiche les images générées et réelles à cette cadence fixe, quelle que soit celle du jeu ; les images en trop sont omises. Les FPS du jeu multipliés doivent l'atteindre, sinon des images se répètent. Ajoute de la latence. Changement de cadence immédiat ; activation ou arrêt au prochain démarrage.",
+        "setting.frame_gen_target.label": "FPS cible de la génération",
         "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
         "setting.frame_generation.label": "Génération d'images",
         "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",

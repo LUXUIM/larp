@@ -16767,7 +16767,7 @@ impl Host {
             });
             crate::dlssfg::steady::chain_made(false);
             let create_direct = |desc: &DXGI_SWAP_CHAIN_DESC1| {
-                let steady = crate::dlssfg::steady::queue(self);
+                let steady = crate::dlssfg::steady::rate().and_then(|_| crate::dlssfg::steady::queue(self));
                 let chain = factory
                     .CreateSwapChainForHwnd(steady.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, desc, None, None)?
                     .cast::<IDXGISwapChain3>()?;

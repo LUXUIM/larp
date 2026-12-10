@@ -336,6 +336,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // A rate, or off.
+        Target::FrameGenTarget => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") || t == "0" => Some(0.0),
+            t => t.parse::<u32>().ok().filter(|v| (30..=480).contains(v)).map(f64::from),
+        },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => {
             let key = output_size_alias(&text);
@@ -450,6 +455,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameGenTarget => larp_gpu::dlssfg::ask_target(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -526,6 +532,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FrameGenTarget => larp_gpu::dlssfg::target_status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
@@ -1128,6 +1135,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenTarget
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1186,6 +1194,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameGenTarget
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson

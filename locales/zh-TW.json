@@ -357,6 +357,8 @@
         "setting.first_person_fov.label": "第一人稱視野 (FOV)",
         "setting.first_person_vehicle_fov.about": "載具內的第一人稱水平視野（16:9 等效，70 至 120，步進 5，或遊戲預設）。預設跟隨第一人稱視野。僅限遊戲版本 1.0.2.1。",
         "setting.first_person_vehicle_fov.label": "第一人稱載具視野 (FOV)",
+        "setting.frame_gen_target.about": "無論遊戲自身幀率如何，都以此固定幀率顯示生成幀和真實幀；多餘的幀會被跳過。遊戲幀率乘以倍數須達到此值，否則畫面會重複。會增加延遲。切換幀率立即生效；開啟或關閉在下次啟動後生效。",
+        "setting.frame_gen_target.label": "幀生成目標 FPS",
         "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x，FSR 固定生成 1 幀）。需開啟 DLSS 或 FSR 超分。",
         "setting.frame_generation.label": "幀生成",
         "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成或 AMD FSR。兩者可與任意超分搭配。",

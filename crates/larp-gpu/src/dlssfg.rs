@@ -103,6 +103,7 @@ use crate::object::This;
 
 #[path = "steady.rs"]
 pub(crate) mod steady;
+pub use steady::{ask as ask_target, status as target_status};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;

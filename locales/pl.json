@@ -354,6 +354,8 @@
         "setting.first_person_fov.label": "FOV z pierwszej osoby",
         "setting.first_person_vehicle_fov.about": "Poziome pole widzenia z pierwszej osoby w pojazdach (odpowiednik 16:9, od 70 do 120 co 5 lub wartość gry). Domyślnie podąża za FOV z pierwszej osoby. Tylko wersja gry 1.0.2.1.",
         "setting.first_person_vehicle_fov.label": "FOV w pojazdach (1P)",
+        "setting.frame_gen_target.about": "Pokazuje klatki wygenerowane i prawdziwe ze stałą częstotliwością, niezależnie od gry; nadmiarowe są pomijane. FPS gry razy mnożnik musi ją osiągać, inaczej klatki się powtarzają. Zwiększa opóźnienie. Zmiana częstotliwości od razu; włączenie lub wyłączenie od następnego uruchomienia.",
+        "setting.frame_gen_target.label": "Docelowe FPS generowania",
         "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do pięciu na każdą (2x do 6x; FSR i DittoSR generują jedną). Wymaga skalowania DLSS, FSR lub DittoSR.",
         "setting.frame_generation.label": "Generowanie klatek",
         "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 6x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem.",

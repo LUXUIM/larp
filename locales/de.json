@@ -358,6 +358,8 @@
         "setting.first_person_fov.label": "Ego-Sichtfeld (FOV)",
         "setting.first_person_vehicle_fov.about": "Horizontales Sichtfeld in der Ego-Perspektive in Fahrzeugen (16:9-Äquivalent, 70 bis 120 in 5er-Schritten oder Spielstandard). Folgt bei Standard dem Ego-Sichtfeld. Nur Spielversion 1.0.2.1.",
         "setting.first_person_vehicle_fov.label": "Ego-Fahrzeug-FOV",
+        "setting.frame_gen_target.about": "Zeigt erzeugte und echte Bilder mit dieser festen Rate, unabhängig von der Bildrate des Spiels; überzählige Bilder entfallen. Spiel-FPS mal Multiplikator müssen sie erreichen, sonst wiederholen sich Bilder. Erhöht die Verzögerung. Wechsel der Rate sofort; ein oder aus ab dem nächsten Start.",
+        "setting.frame_gen_target.label": "Ziel-FPS der Frame-Generierung",
         "setting.frame_generation.about": "Zwischenbilder pro Titelframe: eins bis drei (2x bis 4x; FSR erzeugt eins). Benötigt DLSS oder FSR.",
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",

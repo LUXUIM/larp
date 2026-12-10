@@ -1,4 +1,4 @@
-//! Generated frames shown at a fixed rate (`LARP_FG_STEADY=120`), whatever the
+//! Generated frames shown at a fixed rate (`frame_gen_target`), whatever the
 //! title's own rate does: a thread presents on an even clock and shows, at
 //! each tick, the picture whose time is nearest; pictures over are left out,
 //! and one is shown again where there is no new one.
@@ -23,21 +23,33 @@ const MOST_DELAY: Duration = Duration::from_millis(120);
 /// The sets of pictures kept before one that waits is given up.
 const SETS: usize = 5;
 
-/// The rate asked for, if any.
-pub(crate) fn rate() -> Option<u32> {
-    static RATE: OnceLock<Option<u32>> = OnceLock::new();
-    *RATE.get_or_init(|| {
-        std::env::var("LARP_FG_STEADY")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|rate| (30..=480).contains(rate))
-    })
+/// The rate last given to [`ask`]; 0: none.
+static ASKED_RATE: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a rate (30 to 480; else none), from any thread at any time. One
+/// rate to another takes effect at the next tick; between none and a rate, at
+/// the next swap chain, as it is made for [`queue`] or not.
+pub fn ask(rate: Option<u32>) {
+    ASKED_RATE.store(rate.filter(|rate| (30..=480).contains(rate)).unwrap_or(0), Relaxed);
 }
 
-/// The queue pictures are shown on (none where no rate is asked for).
+/// The rate asked for, if any.
+pub(crate) fn rate() -> Option<u32> {
+    Some(ASKED_RATE.load(Relaxed)).filter(|rate| *rate != 0)
+}
+
+/// For the settings menu: how the rate asked for stands; empty with nothing to say.
+pub fn status() -> String {
+    match (rate(), on()) {
+        (Some(_), false) => "From the next start; not with XeSS, the FSR proxy or Streamline".into(),
+        (None, true) => "Off from the next start".into(),
+        _ => String::new(),
+    }
+}
+
+/// The queue pictures are shown on.
 pub(crate) fn queue(host: &Host) -> Option<&'static ID3D12CommandQueue> {
     static QUEUE: OnceLock<Option<ID3D12CommandQueue>> = OnceLock::new();
-    rate()?;
     QUEUE
         .get_or_init(|| {
             let desc = D3D12_COMMAND_QUEUE_DESC {
@@ -619,11 +631,10 @@ fn tick_from(tick: Instant, now: Instant, period: Duration) -> Instant {
 fn run() {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
     crate::host::frame_thread();
-    let (Some(host), Some(rate)) = (crate::host::host(), rate()) else { return };
+    let Some(host) = crate::host::host() else { return };
     // SAFETY: this thread.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
-    let period = Duration::from_secs(1) / rate;
-    let lead = LEAD.min(period / 4);
+    let mut period = Duration::from_secs(1) / 120;
     let mut tick = Instant::now();
     loop {
         {
@@ -632,6 +643,11 @@ fn run() {
                 state = WAKE.wait(state).unwrap_or_else(|e| e.into_inner());
             }
         }
+        // (Off takes effect at the next swap chain: until then, the last rate.)
+        if let Some(rate) = rate() {
+            period = Duration::from_secs(1) / rate;
+        }
+        let lead = LEAD.min(period / 4);
         tick = tick_from(tick + period, Instant::now(), period);
         crate::frame::pace_sleep(tick.saturating_duration_since(Instant::now() + lead));
         let _chain = held(&PRESENT_CHAIN);
@@ -717,6 +733,14 @@ mod tests {
         assert_eq!(choose(&newer, at(17), 8 * MS), Some(1));
         assert_eq!(choose(&newer, t, 8 * MS), None);
         assert_eq!(choose(&[], at(8), 8 * MS), None);
+    }
+
+    #[test]
+    fn a_rate_out_of_range_is_none() {
+        for (asked, got) in [(Some(240), Some(240)), (Some(29), None), (Some(481), None), (None, None)] {
+            ask(asked);
+            assert_eq!(rate(), got);
+        }
     }
 
     #[test]
