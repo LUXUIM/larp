@@ -1424,7 +1424,29 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    after_load_reset();
     result
+}
+
+/// `LARP_LOAD_RESET=1` (ported from jaxe, GPL-3.0-or-later; on there unless `0`, opt-in here): after the title
+/// built its render phases (a loading screen's end), its frame reset once, 5 s later, at most once a minute, as an
+/// F10 change of a restart-list option does. Some starts have flickering shadows or lights after a load that such a
+/// reset cures; it costs the reset's hitch.
+fn after_load_reset() {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !std::env::var("LARP_LOAD_RESET").is_ok_and(|v| matches!(v.trim(), "1" | "on")) {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 60 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("larp load reset".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        larp_hle::settings::reset_frame("after a load");
+    });
 }
 
 /// Detours the routine that builds the title's render phases in the image

@@ -1809,6 +1809,45 @@ fn show_classic(s: &State) {
     });
 }
 
+/// The title's frame reset (the renderer's resources made again), the way an F10 change of a restart-list option
+/// asks for it: "taa" toggled and put back 2 s later. Ported from jaxe (GPL-3.0-or-later), whose testers found it
+/// cures the flickering shadows and lights some starts have after a loading screen. On its own thread; a second
+/// ask while one runs is dropped.
+pub fn reset_frame(why: &'static str) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static REST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp frame reset".into()).spawn(move || {
+        for step in 0..2 {
+            {
+                let mut g = state();
+                let Some(s) = g.as_mut() else { break };
+                let Some(o) = s.opts.iter().position(|o| o.def.key == "taa") else { break };
+                let n = s.opts[o].def.choices.len();
+                if n == 0 {
+                    break;
+                }
+                if step == 0 {
+                    let now = s.opts[o].wanted;
+                    REST.store(now.unwrap_or(usize::MAX), Ordering::Relaxed);
+                    tracing::info!(why, "settings: frame reset asked (taa toggled and put back)");
+                    change(s, o, Some(now.map_or(0, |i| (i + 1) % n)));
+                } else {
+                    let back = REST.load(Ordering::Relaxed);
+                    change(s, o, if back == usize::MAX { None } else { Some(back) });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        RUNNING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
