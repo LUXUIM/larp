@@ -464,7 +464,7 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). A chosen target at or above
 /// the title's own budget leaves the title's budget untouched.
 fn lower_budget() {
-    let budget = match MODE.load(Relaxed) {
+    let mut budget = match MODE.load(Relaxed) {
         MODE_TITLE => StreamBudget::Title,
         MODE_BYTES => StreamBudget::Bytes(ASKED.load(Relaxed)),
         _ => StreamBudget::Auto,
@@ -474,6 +474,15 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    // `LARP_STREAM_AUTO=1` on a card of 10 GiB or more with the budget left to `auto`: the pool starts at its floor
+    // (`LARP_STREAM_FLOOR_MB`) and [`auto`] grows it while it is full and the card has room.
+    let managed = matches!(budget, StreamBudget::Auto) && auto::on() && own != 0 && physical >= 10 << 30;
+    if managed {
+        let floor = auto::floor(own & !0xFFFF);
+        if floor < own & !0xFFFF {
+            budget = StreamBudget::Bytes(floor);
+        }
+    }
     let (asked, from, source, floored) = match plan_budget_lowering(budget, own, process, physical) {
         BudgetDecision::KeepSilent => return,
         BudgetDecision::KeepTitleExceedsProcess { own, process, auto } => {
@@ -559,6 +568,12 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
+    for (i, c) in categories.iter().enumerate() {
+        CATEGORY_OWN[i].store(c[0], Relaxed);
+    }
+    if managed {
+        auto::start(own, asked, auto::ceiling(own, asked, physical), scale);
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -568,6 +583,151 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The title's own category budgets, kept for [`auto`]'s rescaling.
+static CATEGORY_OWN: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+
+/// `LARP_STREAM_AUTO=1` (ported from jaxe, GPL-3.0-or-later): on a card of 10 GiB or more the pool budget starts
+/// at `LARP_STREAM_FLOOR_MB` (jaxe's launcher: 3600 for Series X files; unset: the title's own, so nothing moves)
+/// and moves while the game runs, by the card's memory: up a step only while the pool is full and the card has
+/// [`auto::HEADROOM`] to spare under its target (jaxe: a bigger pool cost about 3 fps by itself on a 16 GB card),
+/// down by what the card is over, never under the floor nor over the title's own. The new budget reaches the title
+/// at its next hand-out ([`Locked::settle`] goes back to [`LOWERED`]).
+mod auto {
+    use super::*;
+
+    pub(super) const STEP: u64 = 256 << 20;
+    pub(super) const HEADROOM: u64 = 2 << 30;
+    pub(super) const GROW_TICKS: u32 = 5;
+    const TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(super) fn on() -> bool {
+        std::env::var("LARP_STREAM_AUTO").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+    }
+
+    /// The least the pool goes to: `LARP_STREAM_FLOOR_MB`, at most `start`; else `start`.
+    pub(super) fn floor(start: u64) -> u64 {
+        std::env::var("LARP_STREAM_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(start, |mb| (mb << 20).min(start))
+            & !0xFFFF
+    }
+
+    /// The most the pool grows to: the title's own on a card of 14 GiB or more, else a third of the card.
+    pub(super) fn ceiling(own: u64, floor: u64, physical: u64) -> u64 {
+        let own = own & !0xFFFF;
+        if physical == 0 || physical >= (14 << 30) {
+            return own;
+        }
+        (physical / 3).max(floor).min(own) & !0xFFFF
+    }
+
+    /// The next pool budget from `now`, with the pool's `pool_used` and the card's `used` and `target`: down by the
+    /// card's overshoot and a step while the card is over its target (never under `floor`); up a step only while the
+    /// pool is full and the card has [`HEADROOM`] to spare, never over `own`; else as it is.
+    pub(super) fn next(now: u64, own: u64, floor: u64, pool_used: u64, used: u64, target: u64) -> u64 {
+        let floor = floor.min(own);
+        let to = if used > target {
+            now.saturating_sub(used - target + STEP).max(floor)
+        } else if pool_used + STEP >= now && used + HEADROOM < target {
+            (now + STEP).min(own)
+        } else {
+            now
+        };
+        to & !0xFFFF
+    }
+
+    /// The pool's use as the title counts it (read without its lock: a step may be off by a hand-out).
+    fn pool_used() -> u64 {
+        // SAFETY: the title's counter, eight bytes in its mapped image.
+        unsafe { (title().used as *const u64).read_volatile() }
+    }
+
+    /// Category budgets for a pool budget of `to` (the title's own `own`), as [`lower_budget`] sets them.
+    fn rescale(own: u64, to: u64, scale: bool) {
+        let t = title();
+        for (i, c) in CATEGORY_OWN.iter().enumerate() {
+            let v = category_budget(c.load(Relaxed), to, own, scale);
+            // SAFETY: the title's category budgets, eight bytes each in its image; an aligned store the title's
+            // fit reads whole.
+            unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(v) };
+        }
+    }
+
+    fn in_pause() -> bool {
+        TITLE.get().is_some_and(|t| {
+            // SAFETY: the title's pause reasons, a byte in its mapped image.
+            t.pause != 0 && unsafe { (t.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
+        })
+    }
+
+    pub(super) fn start(own: u64, floor: u64, ceiling: u64, scale: bool) {
+        tracing::info!(
+            own_mb = own >> 20,
+            floor_mb = floor >> 20,
+            ceiling_mb = ceiling >> 20,
+            "streamed memory: the pool budget follows the card's memory (LARP_STREAM_AUTO)"
+        );
+        let _ = std::thread::Builder::new().name("larp-stream-auto".into()).spawn(move || {
+            let mut full_ticks: u32 = 0;
+            loop {
+                std::thread::sleep(TICK);
+                let Some(f) = crate::cardmem::figures() else { continue };
+                let now = LOWERED.load(Relaxed);
+                if now == 0 {
+                    return;
+                }
+                let candidate = next(now, ceiling, floor, pool_used(), f.used, f.target());
+                let to = if candidate < now {
+                    full_ticks = 0;
+                    candidate
+                } else if candidate > now {
+                    if in_pause() {
+                        full_ticks = 0;
+                        continue;
+                    }
+                    full_ticks += 1;
+                    if full_ticks < GROW_TICKS {
+                        continue;
+                    }
+                    full_ticks = 0;
+                    candidate
+                } else {
+                    full_ticks = 0;
+                    continue;
+                };
+                rescale(own, to, scale);
+                LOWERED.store(to, Relaxed);
+                tracing::info!(
+                    from_mb = now >> 20,
+                    to_mb = to >> 20,
+                    card_used_mb = f.used >> 20,
+                    card_target_mb = f.target() >> 20,
+                    "streamed memory: pool budget moved with the card's memory (LARP_STREAM_AUTO)"
+                );
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn next_moves_by_the_card() {
+        let (own, floor, target) = (6144 * MIB, 3600 * MIB, 14000 * MIB);
+        // Pool full, card with room: up a step.
+        assert_eq!(super::auto::next(3600 * MIB, own, floor, 3600 * MIB, 8000 * MIB, target), 3856 * MIB);
+        // Pool not full: stays.
+        assert_eq!(super::auto::next(3600 * MIB, own, floor, 2000 * MIB, 8000 * MIB, target), 3600 * MIB);
+        // Card over its target: down, never under the floor.
+        assert_eq!(super::auto::next(4000 * MIB, own, floor, 4000 * MIB, 15000 * MIB, target), floor);
+        // Never over the title's own.
+        assert_eq!(super::auto::next(own, own, floor, own, 8000 * MIB, target), own);
+    }
 }
 
 /// One of the title's category budgets (`category`) once the pool's goes
