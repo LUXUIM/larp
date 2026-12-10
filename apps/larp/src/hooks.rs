@@ -456,6 +456,23 @@ pub fn tint_lookup_exit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Removes the title's per-frame camera turn clamp, so its motion vectors stay
+/// true in fast turns for upscalers and frame generation (`LARP_TURN_LIMIT=1`
+/// keeps it). From jaxe v2026.12.08.5, which ported it from SAS 1.4.2
+/// (GPL-3.0-or-later).
+pub fn camera_turn_limit(blake3_hex: &str, base: usize) {
+    const CLAMP: usize = 0x0087_52D4; // ja +326h
+    if blake3_hex != RETAIL_BUILD || std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        return;
+    }
+    // SAFETY: verified retail build hash, and no title code runs yet; the
+    // write checks the exact stock bytes first.
+    match unsafe { larp_loader::patch(base + CLAMP, &[0x0F, 0x87, 0x26, 0x03, 0, 0], &[0x90; 6]) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns"),
+        Err(e) => tracing::warn!("hook: camera turn clamp not patched: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod ui_pool_tests {
     use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
