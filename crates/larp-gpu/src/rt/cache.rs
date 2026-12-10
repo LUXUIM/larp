@@ -76,8 +76,16 @@ pub(crate) fn mode() -> u8 {
                 mode = text.trim(),
                 mb = bound() >> 20,
                 secs = age().as_secs(),
-                "LARP_RT_STRUCT_CACHE: rehydrated structures kept by their inputs"
+                "LARP_RT_STRUCT_CACHE: rehydrated structures kept by their inputs; a line every 10 s and at exit"
             );
+            // (The layer's ray tracing report is a diagnostics build's: this switch says its own line.)
+            let _ = std::thread::Builder::new().name("larp-rt-cache-report".into()).spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    log_since();
+                }
+            });
+            crate::stall::on_exit(log_since);
         }
         mode
     })
@@ -510,4 +518,12 @@ pub(crate) fn log(frames: f64) {
         f(K_COMPARED),
         k[K_MISMATCH],
     );
+}
+
+/// [`log`] over the frames since the last line.
+fn log_since() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let frames = now.saturating_sub(LAST.swap(now, Ordering::Relaxed)).max(1);
+    log(frames as f64);
 }

@@ -2590,9 +2590,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// slab, positions copy and compacted size; no card work.
 fn reuse(dest: u64, hit: cache::Hit) {
     let cache::Hit { lease, range, compacted, compactable } = hit;
-    let mut m = map();
-    let m = m.get_or_insert_with(BTreeMap::new);
-    put(
+    let mut guard = map();
+    let m = guard.get_or_insert_with(BTreeMap::new);
+    let old = put(
         m,
         dest,
         Structure {
@@ -2610,6 +2610,9 @@ fn reuse(dest: u64, hit: cache::Hit) {
             updated: None,
         },
     );
+    // (what stood at the name goes outside the map's lock)
+    drop(guard);
+    drop(old);
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -5579,7 +5582,6 @@ pub(crate) fn report(frames: f64) {
         );
     }
     positions_report(frames, &delta);
-    cache::log(frames);
     {
         let mut m = MISMATCHED.lock().unwrap_or_else(|e| e.into_inner());
         let said = m.1;
