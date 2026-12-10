@@ -228,7 +228,11 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    // Before subrender.rs changes the task maker: the order checks its code as the build has it.
+    crate::subrender_order::check(image.base());
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: the title's image, mapped; no title code runs yet.
+    unsafe { crate::subrender_order::install(image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::tint_lookup_exit(&hash, image.base());

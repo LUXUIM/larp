@@ -25,6 +25,7 @@ mod prewarm;
 mod run;
 mod shader;
 mod subrender;
+mod subrender_order;
 mod translate;
 mod weather_chapters;
 mod ziplogs;
