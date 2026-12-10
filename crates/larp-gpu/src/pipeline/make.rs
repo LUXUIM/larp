@@ -2948,9 +2948,66 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device (page fault, 0x887A0006): GPU crash
+/// records from RX 9000 cards stopped at it or at [`AMD_MESH_ASKED`] (the gun shop, a party's zoom).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+/// The other mesh program such records stopped at (also the hospital scene's crash, 0x887A0005).
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+/// The draw a card hung at in a story mission's dive (two players' crash logs stopped at it); with it left out the
+/// dive played to its end.
+const AMD_DIVE: &str = "d36148c34da53e8c";
+
+/// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card (ported from jaxe, GPL-3.0-or-later; its players'
+/// crash logs: of the device removals that named the command the card stopped at, 7 of 10 stopped at one of these,
+/// on RX 7600 XT, RX 9070 and RX 9070 XT cards alike): unset or `default`, all three; `off` (or `0`, `none`), none;
+/// else a list of `default` and 16-digit hashes. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list: Vec<String> = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let adds: Vec<String> = match token.as_str() {
+            "default" => vec![AMD_MESH_RX9000.to_owned(), AMD_MESH_ASKED.to_owned(), AMD_DIVE.to_owned()],
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => vec![token.clone()],
+            _ => continue,
+        };
+        for add in adds {
+            if !list.contains(&add) {
+                list.push(add);
+            }
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for this host: none on a card that is not AMD's.
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    // (Read once the device is up: before it, nothing is left out and nothing is kept.)
+    let Some(host) = crate::host::host() else { return &[] };
+    HASHES.get_or_init(|| {
+        if !host.is_amd() {
+            return Vec::new();
+        }
+        let list = amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref());
+        if !list.is_empty() {
+            tracing::info!(
+                programs = ?list,
+                "pipelines: AMD driver crash workarounds: these programs are left out (LARP_AMD_LEAVE_OUT=off draws them)"
+            );
+        }
+        list
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
+    }
+    if shaders.iter().any(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
+        return Some("AMD driver crash workaround (LARP_AMD_LEAVE_OUT=off draws it)");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
@@ -4522,5 +4579,21 @@ mod leave_out_tests {
         assert!(!in_drop_grace(1_000, 3_500, 2500));
         assert!(!in_drop_grace(1_000, 1_000, 0), "no grace: the next ask waits");
         assert!(in_drop_grace(u64::MAX, 0, 0), "the first ask is budgeted still");
+    }
+}
+
+#[cfg(test)]
+mod amd_leave_out_tests {
+    use super::amd_leave_out_list;
+
+    #[test]
+    fn default_off_and_lists() {
+        assert_eq!(amd_leave_out_list(None).len(), 3);
+        assert_eq!(amd_leave_out_list(Some("default")).len(), 3);
+        assert!(amd_leave_out_list(Some("off")).is_empty());
+        assert!(amd_leave_out_list(Some("0")).is_empty());
+        assert_eq!(amd_leave_out_list(Some("0123456789abcdef")), vec!["0123456789abcdef".to_owned()]);
+        assert_eq!(amd_leave_out_list(Some("default,0123456789ABCDEF")).len(), 4);
+        assert!(amd_leave_out_list(Some("junk")).is_empty());
     }
 }
