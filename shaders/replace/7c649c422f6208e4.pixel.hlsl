@@ -1139,7 +1139,14 @@ void frag_main()
         float _3561 = _3560.w;
         bool _3563 = _3521 > 1.0f;
         precise float _246 = _3449 * _3561;
+#ifdef LARP_NO_VIGNETTE
+        // Vignette off (`LARP_VIGNETTE=off`, the `no-vignette` variant; after jaxe): the picture is pulled toward
+        // the colour of row 0x220 by a curve read at the pixel's distance from a centre, times row 0x220's w. Its
+        // weight is 0 here, so the colour stays the picture's.
+        float _3567 = 0.0f;
+#else
         float _3567 = ((_3449 == 0.0f) || (_3561 == 0.0f)) ? 0.0f : _246;
+#endif
         uint _3589;
         uint _3590;
         uint _3591;

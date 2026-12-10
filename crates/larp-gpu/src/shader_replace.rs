@@ -191,6 +191,8 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // Which final pass is loaded (`LARP_VIGNETTE=off`: the `no-vignette` variant).
+    hash.update(if vignette_off() { b"no-vignette" } else { b"vignette" });
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -226,7 +228,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "no-vignette", "no-vignette/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -605,7 +607,24 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        // `LARP_VIGNETTE=off`: a replacement with a `no-vignette` variant (the final pass) is read in its place,
+        // with its own wide variant.
+        if vignette_off()
+            && let Some(mut nv) = load_variant(&dir.join("no-vignette").join(&fname), file, "no-vignette", refused)
+        {
+            nv.wide = load_variant(&dir.join("no-vignette").join("heap-2097152").join(&fname), file, "no-vignette wide", refused)
+                .map(Box::new);
+            nv.od = None;
+            tracing::info!(file = %fname.to_string_lossy(), "shader replacements: the final pass without its vignette (LARP_VIGNETTE=off)");
+            *file = nv;
+        }
     }
+}
+
+/// `LARP_VIGNETTE=off` (or `0`): the final pass's `no-vignette` variant (ported from jaxe, where it is the default).
+fn vignette_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LARP_VIGNETTE").is_ok_and(|v| matches!(v.trim(), "off" | "0")))
 }
 
 /// The file names of `paths` (those that are not valid Unicode left out).
