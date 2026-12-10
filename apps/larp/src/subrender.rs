@@ -35,10 +35,20 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! 6. (From harp, 2026-12-10 source, GPL-3.0-or-later; `LARP_ASYNC_COMPUTE=0`
+//!    leaves it off.) Async compute: each recording thread has a compute context beside its
+//!    graphics one, and every context takes a number from a pool of twelve
+//!    that indexes static tables and the textures' state records (the
+//!    render thread's context and five threads' two each are eleven). The
+//!    pool is ours, of eighteen; the tables by number are moved with room
+//!    for them (step 1); a state record holds an entry per number and
+//!    subresource, so it is allocated for eighteen and the code that finds
+//!    its tail behind the entries reckons with eighteen; the stamps it has
+//!    per number before its entries hold twelve, and the others lie behind
+//!    its tail. A compute context also takes an async ring (5 to 10 in the
+//!    build): the pool of rings, the async queue's block per ring and the
+//!    table of a qword per ring get two more. If any of it cannot be
+//!    placed, the title's own switch turns async compute off.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -50,6 +60,25 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
+
+/// The context numbers the build has, and the ones the pool of ours gives:
+/// the render thread's context and eight recording threads' two each are
+/// seventeen.
+const BUILT_CONTEXTS: usize = 12;
+const CONTEXTS: usize = 18;
+
+/// The queue slots the build has (five recording threads' graphics
+/// contexts, six async rings from 5), and the async rings it gets: one per
+/// recording thread, from 5 on.
+const BUILT_QUEUE_SLOTS: usize = 11;
+const RINGS: usize = 8;
+
+/// A texture's state record with an entry for every context number: the
+/// bytes of its entries per subresource, and where the stamps of the
+/// numbers from twelve lie behind its entries (past the 16-byte tail), less
+/// four bytes for each of the build's numbers.
+const RECORD_ROW: usize = 8 * CONTEXTS;
+const RECORD_BEYOND: usize = 0x84 + 16 - 4 * BUILT_CONTEXTS;
 
 struct Live {
     table: &'static Subrender,
@@ -69,6 +98,8 @@ fn element(by: By, k: usize, index: u8) -> usize {
         By::Slot => index as usize + 1,
         By::Worker => index as usize,
         By::Thread | By::Rank => BUILT + k,
+        By::Context => BUILT_CONTEXTS + k,
+        By::Queue => BUILT_QUEUE_SLOTS + k,
     }
 }
 
@@ -78,6 +109,8 @@ fn elements(by: By, highest: u8) -> (usize, usize) {
         By::Slot => (BUILT + 1, highest as usize + 2),
         By::Worker => (BUILT, highest as usize + 1),
         By::Thread | By::Rank => (BUILT, 16),
+        By::Context => (BUILT_CONTEXTS, CONTEXTS),
+        By::Queue => (BUILT_QUEUE_SLOTS, 5 + RINGS),
     }
 }
 
@@ -130,6 +163,49 @@ fn track_made(entry: usize, _: usize) {
     }
 }
 
+/// The context numbers free, a bit each, and where a context keeps its
+/// number.
+static NUMBERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(((1u64 << CONTEXTS) - 1) as u32);
+static NUMBER_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's `ctx_number_take(ctx)`: the lowest free number,
+/// or -1 when none is (as the title's gives).
+extern "system" fn number_take(ctx: usize) {
+    let mut free = NUMBERS.load(Ordering::Relaxed);
+    let number = loop {
+        if free == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::error!("async compute: all {CONTEXTS} context numbers are taken"));
+            break u32::MAX;
+        }
+        let bit = free & free.wrapping_neg();
+        match NUMBERS.compare_exchange_weak(free, free - bit, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break bit.trailing_zeros(),
+            Err(now) => free = now,
+        }
+    };
+    // SAFETY: a context of the title's, which keeps its number there.
+    unsafe { ((ctx + NUMBER_AT.load(Ordering::Relaxed)) as *mut u32).write(number) };
+}
+
+/// In place of the title's `ctx_number_release(ctx)`: the number back, and
+/// the title's mark of a context without one.
+extern "system" fn number_release(ctx: usize) {
+    let at = (ctx + NUMBER_AT.load(Ordering::Relaxed)) as *mut u32;
+    // SAFETY: as above.
+    unsafe {
+        let number = at.read() & 0xFF;
+        if number < 32 {
+            NUMBERS.fetch_or(1 << number, Ordering::AcqRel);
+        }
+        at.write(0x8080_8080);
+    }
+}
+
+/// The async rings the async queue is to have blocks for when it is made:
+/// 0 while async compute is not set up.
+static ASYNC_RINGS: AtomicUsize = AtomicUsize::new(0);
+
 /// A view as the title keeps it (`rage_tex_view`): the texture at +8, the
 /// range of its last transition at +0x12, its descriptor at +0x18.
 #[repr(C, align(16))]
@@ -168,7 +244,127 @@ unsafe extern "C" {
     fn larp_track_load_second();
     fn larp_track_store_second();
     fn larp_track_clear_first();
+    fn larp_stamp_store_r10();
+    fn larp_stamp_store_r8();
+    fn larp_stamp_load_ebx();
+    fn larp_stamp_store_esi();
+    fn larp_stamp_load_r13d();
+    fn larp_stamp_store_ebp();
 }
+
+// One routine for each of the six instructions that address a state
+// record's stamp by the context number (`stamps`), called in its place: the
+// instruction itself for a number below twelve, else the same on the stamp
+// behind the record's tail (its subresources' count is the word at +0x80).
+// Each keeps every register but its own operand, and the flags.
+std::arch::global_asm!(
+    "
+    .globl larp_stamp_store_r10
+larp_stamp_store_r10:
+    pushfq
+    cmp eax, {built}
+    jae 1f
+    mov [r10 + rax*4 + 0x50], edx
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r10 + 0x80]
+    imul r11d, r11d, {row}
+    add r11, r10
+    mov [r11 + rax*4 + {beyond}], edx
+    pop r11
+    popfq
+    ret
+
+    .globl larp_stamp_store_r8
+larp_stamp_store_r8:
+    pushfq
+    cmp eax, {built}
+    jae 1f
+    mov [r8 + rax*4 + 0x50], edx
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r8 + 0x80]
+    imul r11d, r11d, {row}
+    add r11, r8
+    mov [r11 + rax*4 + {beyond}], edx
+    pop r11
+    popfq
+    ret
+
+    .globl larp_stamp_load_ebx
+larp_stamp_load_ebx:
+    pushfq
+    cmp ebp, {built}
+    jae 1f
+    mov ebx, [r13 + rbp*4 + 0x50]
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r13 + 0x80]
+    imul r11d, r11d, {row}
+    add r11, r13
+    mov ebx, [r11 + rbp*4 + {beyond}]
+    pop r11
+    popfq
+    ret
+
+    .globl larp_stamp_store_esi
+larp_stamp_store_esi:
+    pushfq
+    cmp ebp, {built}
+    jae 1f
+    mov [r13 + rbp*4 + 0x50], esi
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r13 + 0x80]
+    imul r11d, r11d, {row}
+    add r11, r13
+    mov [r11 + rbp*4 + {beyond}], esi
+    pop r11
+    popfq
+    ret
+
+    .globl larp_stamp_load_r13d
+larp_stamp_load_r13d:
+    pushfq
+    cmp r15d, {built}
+    jae 1f
+    mov r13d, [r14 + r15*4 + 0x50]
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r14 + 0x80]
+    imul r11d, r11d, {row}
+    add r11, r14
+    mov r13d, [r11 + r15*4 + {beyond}]
+    pop r11
+    popfq
+    ret
+
+    .globl larp_stamp_store_ebp
+larp_stamp_store_ebp:
+    pushfq
+    cmp r15d, {built}
+    jae 1f
+    mov [r14 + r15*4 + 0x50], ebp
+    popfq
+    ret
+1:  push r11
+    movzx r11d, word ptr [r14 + 0x80]
+    imul r11d, r11d, {row}
+    add r11, r14
+    mov [r11 + r15*4 + {beyond}], ebp
+    pop r11
+    popfq
+    ret
+    ",
+    built = const BUILT_CONTEXTS,
+    row = const RECORD_ROW,
+    beyond = const RECORD_BEYOND,
+);
 
 // One routine for each of the six instructions (`track_slots`), called in
 // its place: the instruction itself for a slot below five, else the same
@@ -592,7 +788,44 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }
+        async_rings(live, this);
         result
+    }
+}
+
+/// The async queue just made (`this`) with a block for every ring async
+/// compute is set up for: the build's blocks, each made alike and none used
+/// yet, then copies of the first. The title frees the blocks with its
+/// `operator delete`, as it allocated them; the build's six are left.
+fn async_rings(live: &Live, this: usize) {
+    let rings = ASYNC_RINGS.load(Ordering::Acquire);
+    let a = &live.table.async_compute;
+    if rings <= a.rings {
+        return;
+    }
+    // SAFETY: the queue the title's constructor has just made, which keeps
+    // the pointer to its blocks and their count there; the title's
+    // allocator, on the thread that makes the device.
+    unsafe {
+        let at = (this + a.ring_blocks_at) as *mut usize;
+        let built = at.read();
+        let allocate: extern "system" fn(usize) -> usize = std::mem::transmute(live.base + a.allocate);
+        let blocks = if built == 0 { 0 } else { allocate(rings * a.ring_block) };
+        if blocks == 0 {
+            // Without them a ring above the build's would use memory behind
+            // the blocks: no compute contexts are made, as with the switch.
+            let disp = i32::from_le_bytes([a.switch.old[2], a.switch.old[3], a.switch.old[4], a.switch.old[5]]);
+            let flag = (live.base + a.switch.rva + a.switch.old.len()).wrapping_add_signed(disp as isize);
+            (flag as *mut u8).write(0);
+            tracing::error!("async compute: the async queue's ring blocks not allocated; async compute off");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(built as *const u8, blocks as *mut u8, a.rings * a.ring_block);
+        for ring in a.rings..rings {
+            std::ptr::copy_nonoverlapping(built as *const u8, (blocks + ring * a.ring_block) as *mut u8, a.ring_block);
+        }
+        at.write(blocks);
+        ((this + a.ring_count_at) as *mut u32).write(rings as u32);
     }
 }
 
@@ -654,23 +887,25 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
-    // 1. The arrays.
+    // 1. The arrays: by thread, and by context number and queue slot.
     let moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
+        .chain(s.async_compute.tables)
         .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
-    let homes = match unsafe { larp_loader::move_data(base, &moved) } {
+    let mut homes = match unsafe { larp_loader::move_data(base, &moved) } {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
             return;
         }
     };
-    let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
-    tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
+    let by_context = homes.split_off(s.tables.len());
+    let sites: u32 = s.tables.iter().chain(s.async_compute.tables).map(|t| t.sites).sum();
+    tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", moved.len());
     let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
@@ -678,18 +913,97 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             live.added_elements(i, |element, _| unsafe { std::ptr::write_bytes(element as *mut u8, 0xFF, t.stride) });
         }
     }
+    for (t, &home) in s.async_compute.tables.iter().zip(&by_context) {
+        if t.fill == Fill::Ones {
+            let (built, all) = elements(t.by, highest);
+            // SAFETY: the elements behind the build's of an array of ours,
+            // which has room for `all`.
+            unsafe { std::ptr::write_bytes((home + built * t.stride) as *mut u8, 0xFF, (all - built) * t.stride) };
+        }
+    }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+        Ok((replayed, async_compute)) => tracing::info!(
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; {async_compute}"
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
 
-/// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+/// Step 6: the title's context numbers, state records and async rings made
+/// to hold a compute context for each of the recording threads. Every site
+/// is compared with the table first, so that nothing is changed unless all
+/// can be: a state record laid out for eighteen numbers by some of the code
+/// and for twelve by the rest would corrupt every texture's state.
+fn async_compute(s: &Subrender, base: usize) -> Result<(), String> {
+    let a = &s.async_compute;
+    let sites = [&a.record_size, &a.record_fill, &a.ring_pool, &a.ring_timestamps].into_iter().chain(&a.record_tail).chain(&a.stamps);
+    for (rva, old) in sites.map(|site| (site.rva, site.old)).chain([(a.take.0, a.take.1), (a.release.0, a.release.1)]) {
+        // SAFETY: bytes of the mapped image's code, where the table says.
+        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) } != old {
+            return Err(format!("the code at title+{rva:#x} is not as the table has it"));
+        }
+    }
+    if a.rings > RINGS || RINGS > 8 || 5 + RINGS > 32 {
+        return Err(format!("{RINGS} async rings do not fit the title's byte of them"));
+    }
+
+    // SAFETY (every call below): the bytes were compared above; no title
+    // code runs yet.
+    let patch = |what: &str, site: &larp_game::subrender::Site, new: &[u8]| unsafe {
+        larp_loader::patch(base + site.rva, site.old, new).map_err(|e| format!("{what} at title+{:#x} not patched: {e}", site.rva))
+    };
+    NUMBER_AT.store(a.number_at, Ordering::Relaxed);
+    unsafe { larp_loader::replace(base + a.take.0, a.take.1, number_take as *const () as usize) }
+        .map_err(|e| format!("the context numbers' take at title+{:#x} not replaced: {e}", a.take.0))?;
+    unsafe { larp_loader::replace(base + a.release.0, a.release.1, number_release as *const () as usize) }
+        .map_err(|e| format!("the context numbers' release at title+{:#x} not replaced: {e}", a.release.0))?;
+
+    // A record's size: `imul eax, edi, row; lea rbx, [rax + header, tail
+    // and the stamps behind it]`.
+    let mut size = vec![0x69, 0xC7];
+    size.extend((RECORD_ROW as u32).to_le_bytes());
+    size.extend([0x48, 0x8D, 0x98]);
+    size.extend(((0x84 + 16 + 4 * (CONTEXTS - BUILT_CONTEXTS)) as u32).to_le_bytes());
+    size.resize(a.record_size.old.len(), 0x90);
+    patch("a state record's size", &a.record_size, &size)?;
+    // Its entries' first state: `imul edx, r8d, row; xor r8d, r8d`.
+    let mut fill = vec![0x41, 0x69, 0xD0];
+    fill.extend((RECORD_ROW as u32).to_le_bytes());
+    fill.extend([0x45, 0x31, 0xC0]);
+    patch("a state record's first state", &a.record_fill, &fill)?;
+    // Its tail: `imul r32, r32, row; nop` on the register of the `lea`.
+    for site in &a.record_tail {
+        let reg = (site.old[2] >> 3) & 7;
+        let mut tail = vec![0x69, 0xC0 | reg << 3 | reg];
+        tail.extend((RECORD_ROW as u32).to_le_bytes());
+        tail.push(0x90);
+        patch("a state record's tail", site, &tail)?;
+    }
+    let routines: [unsafe extern "C" fn(); 6] =
+        [larp_stamp_store_r10, larp_stamp_store_r8, larp_stamp_load_ebx, larp_stamp_store_esi, larp_stamp_load_r13d, larp_stamp_store_ebp];
+    for (site, routine) in a.stamps.iter().zip(routines) {
+        let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
+        stub.extend((routine as usize as u64).to_le_bytes());
+        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
+            .map_err(|e| format!("a state record's stamp at title+{:#x} not patched: {e}", site.rva))?;
+    }
+
+    // The rings: a bit each from 5, no timestamp heap of their own (as the
+    // build's), and the async queue's blocks when it is made.
+    let mut pool = a.ring_pool.old.to_vec();
+    *pool.last_mut().unwrap_or(&mut 0) = ((1u32 << RINGS) - 1) as u8;
+    patch("the async rings' pool", &a.ring_pool, &pool)?;
+    let mut timestamps = a.ring_timestamps.old.to_vec();
+    *timestamps.last_mut().unwrap_or(&mut 0) = (5 + RINGS - 1) as u8;
+    patch("the queue slots without a timestamp heap", &a.ring_timestamps, &timestamps)?;
+    ASYNC_RINGS.store(RINGS, Ordering::Release);
+    Ok(())
+}
+
+/// Steps 3 to 6, the count last: with any of 3 to 5 missing the title keeps
+/// its five threads; without 6 it keeps them with async compute off.
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<(usize, String), String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -791,7 +1105,18 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    // `LARP_ASYNC_COMPUTE=0`: async compute off with the added threads, as
+    // before this port (from harp, 2026-12-10 source, GPL-3.0-or-later).
+    let wanted = !matches!(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
+    let tried = if wanted { async_compute(s, base) } else { Err("LARP_ASYNC_COMPUTE=0".to_owned()) };
+    let async_compute = match tried {
+        Ok(()) => format!("async compute on ({CONTEXTS} context numbers, {RINGS} async rings)"),
+        Err(e) => {
+            let switch = &s.async_compute.switch;
+            patch("async compute's switch", switch.rva, switch.old, &with_last(switch, &[0]))?;
+            format!("async compute off: {e}")
+        }
+    };
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    Ok((s.replay.len(), async_compute))
 }

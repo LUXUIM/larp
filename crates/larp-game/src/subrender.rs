@@ -22,6 +22,13 @@ pub enum By {
     Thread,
     /// The number of tasks under way when a task is made.
     Rank,
+    /// A render context's number (`ctx+0x12190`): twelve in the build, for
+    /// the render thread's context and each recording thread's two.
+    Context,
+    /// A render context's queue slot (the first value at `ctx+0x12300`): a
+    /// recording thread's graphics context has 0 to 4, a compute context its
+    /// async ring, 5 to 10; eleven in the build.
+    Queue,
 }
 
 /// What an added thread's element of a table starts as.
@@ -132,6 +139,55 @@ pub struct AsyncQueue {
     pub event_create: usize,
 }
 
+/// Async compute on more recording threads than the build's: each recording
+/// thread has a compute context beside its graphics one (seventeen contexts
+/// for eight threads), and each compute context an async ring of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncCompute {
+    /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
+    pub switch: Site,
+    /// The static tables by context number and by queue slot.
+    pub tables: &'static [Table],
+    /// `ctx_number_take(ctx)` and `ctx_number_release(ctx)`, which give and
+    /// take back the number at `ctx + number_at` from a word of twelve bits:
+    /// where each starts, and its first bytes.
+    pub take: (usize, &'static [u8]),
+    pub release: (usize, &'static [u8]),
+    pub number_at: usize,
+    /// A texture's state record (`tex_alloc_state_track`): a dword stamp per
+    /// context number at +0x50 (twelve, up to the count word at +0x80), then
+    /// from +0x84 an entry of 8 bytes per context number and subresource
+    /// (`[number][count]`), then a 16-byte tail at `0x84 + 96 * count`.
+    /// The instructions of its size (`lea eax, [rdi*4]` to `cmovz rbx, rdx`,
+    /// count in edi, size into rbx), of the count of entries its first state
+    /// is written to (`lea rdx, [r8 + r8*2]; xor r8d, r8d; shl edx, 5`, count
+    /// in r8), and the five `lea r, [r + r*2]; shl r32, 5` that place its tail.
+    pub record_size: Site,
+    pub record_fill: Site,
+    pub record_tail: [Site; 5],
+    /// The six instructions that address a record's stamp by the number, in
+    /// this order: in the function that stamps the records of two lists for
+    /// a number (title+0x15331D0) the two stores of edx (record r10, then r8;
+    /// number rax); in `gctx_record_first_use` the load into ebx and
+    /// the store of esi (record r13, number rbp); in
+    /// `gctx_worker_xrec_get_or_alloc` the load into r13d and the store of
+    /// ebp (record r14, number r15).
+    pub stamps: [Site; 6],
+    /// `mov byte [async_ring_pool], 0x3F`: six rings, numbered from 5.
+    pub ring_pool: Site,
+    /// `cmp ecx, 10` in the map from a queue slot to its timestamp heap:
+    /// slots 1 to 10 have none of their own, 11 and up a fixed one.
+    pub ring_timestamps: Site,
+    /// In the async queue: the pointer to a block per ring, a block's size,
+    /// the count of rings, and the blocks the build has.
+    pub ring_blocks_at: usize,
+    pub ring_block: usize,
+    pub ring_count_at: usize,
+    pub rings: usize,
+    /// `xmem_new16(size) -> address`.
+    pub allocate: usize,
+}
+
 /// The particle manager's three arrays by worker, which lie inside the
 /// object: the object is made longer and the arrays are used at its end.
 #[derive(Debug, Clone, Copy)]
@@ -181,8 +237,7 @@ pub struct Subrender {
     pub tag_index: Site,
     /// `cmp reg, 4`: the highest rank that has a page reservation.
     pub rank_bounds: [Site; 3],
-    /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
-    pub async_compute: Site,
+    pub async_compute: AsyncCompute,
     pub async_queue: AsyncQueue,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
@@ -229,6 +284,33 @@ use crate::mips::CallSite;
 
 include!("subrender_table.rs");
 
+/// The static tables by context number (all of them start zeroed, and only
+/// code that reads the number addresses them, at offset 0), and the one by
+/// queue slot that async compute's rings use (every slot set to -1 at the
+/// device's start). The counts are those `larp_loader::move_data` finds in
+/// this build.
+pub(crate) const CONTEXT_TABLES: &[Table] = &[
+    // Immediate-mode draws: primitive, buffer offset, vertex count, write
+    // pointers (24-, 36- and 48-byte vertices).
+    Table { rva: 0x9AB_3B80, len: 0x30, stride: 4, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 92, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x9AB_3BB0, len: 0x30, stride: 4, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 81, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x9AB_3BE0, len: 0x30, stride: 4, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 80, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x9AB_3C10, len: 0x60, stride: 8, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 78, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x91A_C980, len: 0x60, stride: 8, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 8, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x918_8C70, len: 0x60, stride: 8, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 3, extra: &[], fields: &[], fix: &[] },
+    // Constants a context last bound: their key, 128 and 480 bytes.
+    Table { rva: 0x75E_8F34, len: 0x30, stride: 4, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 5, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x75E_8F80, len: 0x600, stride: 128, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 5, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x75E_9580, len: 0x1680, stride: 480, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 5, extra: &[], fields: &[], fix: &[] },
+    // An object and a function per context, released together.
+    Table { rva: 0x75E_7EC0, len: 0x60, stride: 8, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 2, extra: &[], fields: &[], fix: &[] },
+    Table { rva: 0x75E_7F20, len: 0x60, stride: 8, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 2, extra: &[], fields: &[], fix: &[] },
+    // A stack of 80-byte entries per context, its depth at +640.
+    Table { rva: 0x766_3CF0, len: 0x1E60, stride: 648, rows: &[0x0], by: By::Context, fill: Fill::Zero, sites: 2, extra: &[], fields: &[], fix: &[] },
+    // A qword per queue slot that an async ring's submissions point at.
+    Table { rva: 0x75D_F050, len: 0x58, stride: 8, rows: &[0x0], by: By::Queue, fill: Fill::Ones, sites: 13, extra: &[], fields: &[], fix: &[] },
+];
+
 pub(crate) const SUBRENDER: Subrender = Subrender {
     tables: TABLES,
     wait_semaphores: SEMAPHORE_TABLE,
@@ -244,7 +326,49 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x55C_C066, old: &[0x41, 0x83, 0xFA, 0x04] },
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
-    async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    async_compute: AsyncCompute {
+        switch: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+        tables: CONTEXT_TABLES,
+        take: (0x5EB_21B0, &[0x66, 0x8B, 0x15, 0x01, 0x5D, 0x73, 0x01]),
+        release: (0x247_51C0, &[0x8A, 0x81, 0x90, 0x21, 0x01, 0x00]),
+        number_at: 0x1_2190,
+        record_size: Site {
+            rva: 0x48_D845,
+            old: &[
+                0x8D, 0x04, 0xBD, 0x00, 0x00, 0x00, 0x00, // lea eax, [rdi*4]
+                0x8D, 0x04, 0x40, // lea eax, [rax + rax*2]
+                0x48, 0x8D, 0x14, 0xC5, 0x84, 0x00, 0x00, 0x00, // lea rdx, [rax*8 + 0x84]
+                0x48, 0x8D, 0x04, 0xC5, 0x87, 0x00, 0x00, 0x00, // lea rax, [rax*8 + 0x87]
+                0x48, 0x21, 0xC3, // and rbx, rax
+                0x48, 0x83, 0xCB, 0x10, // or rbx, 0x10
+                0x40, 0xF6, 0xC6, 0x60, // test sil, 0x60
+                0x48, 0x0F, 0x44, 0xDA, // cmovz rbx, rdx
+            ],
+        },
+        record_fill: Site { rva: 0x48_D9B4, old: &[0x4B, 0x8D, 0x14, 0x40, 0x45, 0x31, 0xC0, 0xC1, 0xE2, 0x05] },
+        record_tail: [
+            Site { rva: 0x16_4EA3, old: &[0x48, 0x8D, 0x14, 0x52, 0xC1, 0xE2, 0x05] },
+            Site { rva: 0x193_E0A5, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+            Site { rva: 0x193_E0DA, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+            Site { rva: 0x50A_62BA, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+            Site { rva: 0x50A_6468, old: &[0x48, 0x8D, 0x0C, 0x49, 0xC1, 0xE1, 0x05] },
+        ],
+        stamps: [
+            Site { rva: 0x153_31EE, old: &[0x41, 0x89, 0x54, 0x82, 0x50] },
+            Site { rva: 0x153_3215, old: &[0x41, 0x89, 0x54, 0x80, 0x50] },
+            Site { rva: 0x4DB_D748, old: &[0x41, 0x8B, 0x5C, 0xAD, 0x50] },
+            Site { rva: 0x4DB_D7F2, old: &[0x41, 0x89, 0x74, 0xAD, 0x50] },
+            Site { rva: 0x4DB_E4EA, old: &[0x47, 0x8B, 0x6C, 0xBE, 0x50] },
+            Site { rva: 0x4DB_E584, old: &[0x43, 0x89, 0x6C, 0xBE, 0x50] },
+        ],
+        ring_pool: Site { rva: 0x247_1140, old: &[0xC6, 0x05, 0xCE, 0x6A, 0x17, 0x05, 0x3F] },
+        ring_timestamps: Site { rva: 0x4E8_A3EF, old: &[0x83, 0xF9, 0x0A] },
+        ring_blocks_at: 0x18,
+        ring_block: 0x210,
+        ring_count_at: 0x24,
+        rings: 6,
+        allocate: 0x4F9_7130,
+    },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
