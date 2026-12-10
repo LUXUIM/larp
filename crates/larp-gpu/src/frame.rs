@@ -224,7 +224,7 @@ impl Drop for WaitTimer {
 
 /// Sleeps until `duration` has elapsed using a thread-local high-resolution waitable timer
 /// plus a brief sub-0.5 ms spin tail so pacing is not quantized to 1–2 ms OS timer ticks.
-fn pace_sleep(duration: Duration) {
+pub(crate) fn pace_sleep(duration: Duration) {
     if duration.is_zero() {
         return;
     }

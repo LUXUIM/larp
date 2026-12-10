@@ -16510,6 +16510,7 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        crate::dlssfg::steady::stop();
         if let Some(proxy) = &mut p.fsr_proxy {
             proxy.disable(&p.swap_chain);
         }
@@ -16522,9 +16523,12 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+            let Ok(mut back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            if crate::dlssfg::steady::on() {
+                back = crate::dlssfg::steady::stand_in(self, [width, height], format)?;
+            }
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -16663,6 +16667,7 @@ impl Host {
                         crate::antilag::frame_type(false);
                     }
                 }
+                crate::dlssfg::steady::copy_stand_in(self, &self.queues[crate::queues::GRAPHICS], &p.swap_chain);
                 let result = p.swap_chain.Present(0, present_flags());
                 presented(result);
                 if let Some(xefg) = &mut p.xefg {
@@ -16760,10 +16765,14 @@ impl Host {
             let proxied = xefg_proxy.is_none().then(|| crate::slfg::swap_chain_factory(&factory)).flatten().map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            crate::dlssfg::steady::chain_made(false);
             let create_direct = |desc: &DXGI_SWAP_CHAIN_DESC1| {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, desc, None, None)?
-                    .cast::<IDXGISwapChain3>()
+                let steady = crate::dlssfg::steady::queue(self);
+                let chain = factory
+                    .CreateSwapChainForHwnd(steady.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?;
+                crate::dlssfg::steady::chain_made(steady.is_some());
+                Ok::<_, windows::core::Error>(chain)
             };
             let amd_proxy = if self.is_amd() && crate::fsrfg::proxy_requested() && xefg_proxy.is_none()
                 && proxied.as_ref().is_none_or(Result::is_err)
